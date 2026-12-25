@@ -14,13 +14,7 @@ test('snapshot UI after restart', async ({ page }) => {
   const cards = await page.locator('.card').all()
   for (const card of cards) {
     const name = (await card.locator('h3').first().textContent())?.trim()
-    const classes = await card.getAttribute('class') ?? ''
-    const status = classes.includes('glow-success') ? 'running'
-      : classes.includes('glow-error') ? 'error'
-      : 'stopped/other'
-    // try to read terminal first-line / "No output" indicator
-    const term = await card.locator('.terminal-output').first().textContent()
-    const termPreview = (term ?? '').trim().slice(0, 60)
-    console.log(`[CARD] ${name?.padEnd(28)} | ${status.padEnd(12)} | term=${JSON.stringify(termPreview)}`)
+    const status = await card.getAttribute('data-status')
+    console.log(`[CARD] ${name?.padEnd(28)} | ${status}`)
   }
 })

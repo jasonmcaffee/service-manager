@@ -40,7 +40,7 @@ async function createTestService(request: APIRequestContext, name: string, comma
 
 /** Returns the deterministic log file path used by service-manager for a given id. */
 function logFilePath(serviceId: string): string {
-  return path.join(os.tmpdir(), 'service-manager', 'logs', `service-${serviceId}.log`)
+  return path.join(process.env.SERVICE_MANAGER_RUNTIME_DIR ?? path.join(os.tmpdir(), 'service-manager'), 'logs', `service-${serviceId}.log`)
 }
 
 /** Finds the service card for a service by name. */
@@ -48,9 +48,10 @@ function serviceCard(page: import('@playwright/test').Page, name: string) {
   return page.locator('.card', { has: page.locator('h3', { hasText: name }) })
 }
 
-/** Finds the terminal output container inside a card. */
-function terminal(page: import('@playwright/test').Page, name: string) {
-  return serviceCard(page, name).locator('.terminal-output')
+/** Opens the full screen modal of a service and returns its terminal output container. */
+async function openTerminal(page: import('@playwright/test').Page, name: string) {
+  await serviceCard(page, name).locator('h3').click()
+  return page.getByRole('dialog', { name }).locator('.terminal-output')
 }
 
 /** Clicks the power button inside a specific service card. */
@@ -78,7 +79,7 @@ test.describe('service terminal output', () => {
       await clickStart(page, 'E2E-LogAppear')
 
       // Terminal should show our unique token within 15 s
-      await expect(terminal(page, 'E2E-LogAppear')).toContainText('log-appear-token', { timeout: 15000 })
+      await expect(await openTerminal(page, 'E2E-LogAppear')).toContainText('log-appear-token', { timeout: 15000 })
     } finally {
       await cleanup()
     }
@@ -98,12 +99,12 @@ test.describe('service terminal output', () => {
 
       await clickStart(page, 'E2E-ErrorPersist')
 
-      // Wait for the service card to show an error glow (status → error)
+      // Wait for the service card to show the error status
       const card = serviceCard(page, 'E2E-ErrorPersist')
-      await expect(card).toHaveClass(/glow-error/, { timeout: 12000 })
+      await expect(card).toHaveAttribute('data-status', 'error', { timeout: 12000 })
 
       // The terminal MUST still have the output even after the process died
-      await expect(terminal(page, 'E2E-ErrorPersist')).toContainText('error-persist-token', { timeout: 5000 })
+      await expect(await openTerminal(page, 'E2E-ErrorPersist')).toContainText('error-persist-token', { timeout: 5000 })
     } finally {
       await cleanup()
     }
@@ -129,7 +130,7 @@ test.describe('service terminal output', () => {
       await clickStart(page, 'E2E-Truncation')
 
       // The fresh token must appear — proving the truncation was handled correctly
-      await expect(terminal(page, 'E2E-Truncation')).toContainText('fresh-after-truncation', { timeout: 15000 })
+      await expect(await openTerminal(page, 'E2E-Truncation')).toContainText('fresh-after-truncation', { timeout: 15000 })
     } finally {
       await cleanup()
     }
@@ -168,9 +169,8 @@ test.describe('service terminal output', () => {
       await page.waitForSelector('h3:has-text("E2E-Adoption")', { timeout: 8000 })
 
       // After start the terminal should be live (not showing "No output" forever)
-      const term = terminal(page, 'E2E-Adoption')
       // Wait for the terminal to either show content or the process to be running
-      await expect(serviceCard(page, 'E2E-Adoption')).toHaveClass(/glow-success/, { timeout: 15000 })
+      await expect(serviceCard(page, 'E2E-Adoption')).toHaveAttribute('data-status', 'running', { timeout: 15000 })
     } finally {
       await cleanup()
     }

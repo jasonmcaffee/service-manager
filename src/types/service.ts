@@ -91,3 +91,13 @@ export interface RunProfile {
   updatedAt: string
   services: RunProfileService[]
 }
+
+/**
+ * Returns the status to show for a service. A no-port service in the error state is shown as
+ * stopped, because it has no port whose silence would mean something went wrong.
+ * @param service - the service as the API returned it
+ */
+export function displayStatus(service: Service): ServiceStatus {
+  if (service.noPort && service.status === 'error') return 'stopped'
+  return service.status || 'stopped'
+}

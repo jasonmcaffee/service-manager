@@ -448,10 +448,12 @@ impl AppState {
     }
 
     /// Reconciles a no-port service by the existing 30-minute run-log freshness rule.
+    ///
+    /// A service somebody stopped is never adopted back, see `should_adopt_no_port`.
     fn reconcile_no_port(&self, service: &ServiceRow) -> AppResult<()> {
         let log = run_log_path(&self.config.runtime_root, &service.id);
         let fresh = log.metadata().ok().and_then(|metadata| metadata.modified().ok()).and_then(|modified| SystemTime::now().duration_since(modified).ok()).is_some_and(|age| age <= NO_PORT_FRESHNESS);
-        if fresh && !self.processes.is_running(&service.id) { self.processes.adopt(&service.id, None, ProcessKind::NoPortAdopted)?; }
+        if should_adopt_no_port(service, fresh, self.processes.is_running(&service.id)) { self.processes.adopt(&service.id, None, ProcessKind::NoPortAdopted)?; }
         if !fresh && (service.status == "running" || self.processes.is_running(&service.id)) { self.processes.mark_stopped(service, "its log file stopped being written to")?; }
         Ok(())
     }
@@ -614,6 +616,17 @@ fn planned_service_results(actions: &[(String, String)], database: &Database) ->
     }).collect()
 }
 
+/// Decides whether a no-port service with a recently written run log counts as running.
+///
+/// Stopping a service writes its last lines to the same run log, so for the next 30 minutes the
+/// log looks fresh. Adopting on freshness alone showed a stopped NInfer as running and turned its
+/// next Start click into a Stop (task-3767). A service whose desired status is `stopped` stays stopped.
+/// @param log_is_fresh - whether the run log was written inside the freshness window
+/// @param is_running - whether the service is already tracked as running
+fn should_adopt_no_port(service: &ServiceRow, log_is_fresh: bool, is_running: bool) -> bool {
+    log_is_fresh && !is_running && service.desired_status != "stopped"
+}
+
 /// Selects boot retry candidates from active-profile intent and the latest runtime state.
 fn boot_retry_candidates(services: &[ServiceRow], profile: &ProfileView, running: &HashSet<String>) -> Vec<String> {
     let boot_ids = profile.services.iter().filter(|entry| entry.start_on_boot).map(|entry| entry.service_id.as_str()).collect::<HashSet<_>>();
@@ -723,6 +736,15 @@ mod tests {
         let profile = fixture_profile(&["retry", "stopped", "up"]);
         let running = HashSet::from(["up".to_owned()]);
         assert_eq!(boot_retry_candidates(&services, &profile, &running), vec!["retry"]);
+    }
+
+    /// A stopped no-port service is not adopted back because its final log lines are recent.
+    #[test]
+    fn no_port_adoption_respects_a_deliberate_stop() {
+        assert!(!should_adopt_no_port(&fixture_service("stopped", "stopped", false), true, false));
+        assert!(should_adopt_no_port(&fixture_service("wanted", "running", false), true, false));
+        assert!(!should_adopt_no_port(&fixture_service("wanted", "running", false), false, false));
+        assert!(!should_adopt_no_port(&fixture_service("wanted", "running", false), true, true));
     }
 
     /// Windows services prefer a Windows listener and fall back to a real WSL listener.

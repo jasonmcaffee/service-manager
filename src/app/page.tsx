@@ -19,19 +19,16 @@ import { CSS } from '@dnd-kit/utilities'
 import { Service, RunProfile } from '@/types/service'
 import { ServiceCard } from '@/components/ServiceCard'
 import { AddServiceModal } from '@/components/AddServiceModal'
-import { EditServiceModal } from '@/components/EditServiceModal'
+import { ServiceModal } from '@/components/ServiceModal'
 import { Header } from '@/components/Header'
 import { useServiceOrder } from '@/hooks/useServiceOrder'
-import { useCollapsedServices } from '@/hooks/useCollapsedServices'
-import { Loader2, ServerOff } from 'lucide-react'
+import { Loader2, ServerOff, X } from 'lucide-react'
 
 interface SortableServiceCardProps {
   service: Service
-  isCollapsed: boolean
-  onToggleCollapse: () => void
-  onUpdate: (service: Service) => void
   onPatch: (patch: Partial<Service> & { id: string }) => void
-  onEditClick: (service: Service) => void
+  onOpen: (id: string) => void
+  onError: (message: string) => void
 }
 
 interface ProfileSwitchStatus {
@@ -44,9 +41,9 @@ interface ProfileSwitchStatus {
   } | null
 }
 
-/** Wraps ServiceCard with dnd-kit sortable behaviour. Memoized to prevent sibling re-renders. */
-const SortableServiceCard = memo(function SortableServiceCard({ service, isCollapsed, onToggleCollapse, onUpdate, onPatch, onEditClick }: SortableServiceCardProps) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: service.id })
+/** Wraps ServiceCard so it can be dragged to a new place. Memoized to prevent sibling re-renders. */
+const SortableServiceCard = memo(function SortableServiceCard({ service, onPatch, onOpen, onError }: SortableServiceCardProps) {
+  const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: service.id })
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -55,36 +52,18 @@ const SortableServiceCard = memo(function SortableServiceCard({ service, isColla
   }
 
   return (
-    <div ref={setNodeRef} style={style}>
-      <ServiceCard
-        service={service}
-        isCollapsed={isCollapsed}
-        onToggleCollapse={onToggleCollapse}
-        onUpdate={onUpdate}
-        onPatch={onPatch}
-        onEditClick={onEditClick}
-        dragHandleProps={{ ...attributes, ...listeners }}
-      />
+    <div ref={setNodeRef} style={style} {...listeners}>
+      <ServiceCard service={service} onPatch={onPatch} onOpen={onOpen} onError={onError} />
     </div>
   )
 }, (prev, next) => {
-  // Only re-render when this card's own data or collapse state changes.
-  // Callback references are deliberately excluded — they are re-created on each
-  // parent render but their identity doesn't affect the rendered output.
+  // Only re-render when something the card shows changes. The callbacks are stable.
   return (
     prev.service.id === next.service.id &&
     prev.service.status === next.service.status &&
-    prev.service.pid === next.service.pid &&
-    prev.service.port === next.service.port &&
     prev.service.noPort === next.service.noPort &&
-    prev.service.wsl === next.service.wsl &&
     prev.service.name === next.service.name &&
-    prev.service.description === next.service.description &&
-    prev.service.command === next.service.command &&
-    prev.service.cudaDevice === next.service.cudaDevice &&
-    prev.service.startOnBoot === next.service.startOnBoot &&
-    prev.service.autoRestart === next.service.autoRestart &&
-    prev.isCollapsed === next.isCollapsed
+    prev.service.description === next.service.description
   )
 })
 
@@ -94,12 +73,12 @@ export default function Home() {
   const [activeProfile, setActiveProfile] = useState<RunProfile | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [isAddModalOpen, setIsAddModalOpen] = useState(false)
-  const [editingService, setEditingService] = useState<Service | null>(null)
+  const [openServiceId, setOpenServiceId] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [profileSwitchStatus, setProfileSwitchStatus] = useState<ProfileSwitchStatus>({ applying: false, switch: null })
 
   const { orderedServices, setOrder } = useServiceOrder(services)
-  const { isCollapsed, toggle: toggleCollapse } = useCollapsedServices()
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } })
@@ -253,6 +232,9 @@ export default function Home() {
     setServices(prev => prev.filter(s => s.id !== id))
   }, [])
 
+  const closeService = useCallback(() => setOpenServiceId(null), [])
+
+  const openService = services.find(s => s.id === openServiceId) ?? null
   const runningCount = services.filter(s => s.status === 'running').length
 
   return (
@@ -273,6 +255,14 @@ export default function Home() {
       />
 
       <main className="w-full px-4 py-4">
+        {actionError && (
+          <div role="alert" className="mb-3 flex items-start gap-3 text-sm text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">
+            <p className="flex-1 break-words">{actionError}</p>
+            <button type="button" onClick={() => setActionError(null)} aria-label="Dismiss" className="p-0.5 hover:text-red-300">
+              <X size={16} />
+            </button>
+          </div>
+        )}
         {isLoading ? (
           <div className="flex flex-col items-center justify-center py-20">
             <Loader2 size={40} className="text-accent animate-spin" />
@@ -307,16 +297,14 @@ export default function Home() {
               items={orderedServices.map(s => s.id)}
               strategy={rectSortingStrategy}
             >
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-2">
                 {orderedServices.map(service => (
                   <SortableServiceCard
                     key={service.id}
                     service={service}
-                    isCollapsed={isCollapsed(service.id)}
-                    onToggleCollapse={() => toggleCollapse(service.id)}
-                    onUpdate={handleUpdateService}
                     onPatch={applyServicePatch}
-                    onEditClick={setEditingService}
+                    onOpen={setOpenServiceId}
+                    onError={setActionError}
                   />
                 ))}
               </div>
@@ -331,14 +319,17 @@ export default function Home() {
         onAdd={handleAddService}
       />
 
-      <EditServiceModal
-        service={editingService}
-        isOpen={editingService !== null}
-        activeProfileId={activeProfile?.id ?? null}
-        onClose={() => setEditingService(null)}
-        onSave={handleUpdateService}
-        onDelete={handleDeleteService}
-      />
+      {openService && (
+        <ServiceModal
+          key={openService.id}
+          service={openService}
+          activeProfileId={activeProfile?.id ?? null}
+          onClose={closeService}
+          onUpdate={handleUpdateService}
+          onPatch={applyServicePatch}
+          onDelete={handleDeleteService}
+        />
+      )}
     </div>
   )
 }

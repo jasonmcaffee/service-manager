@@ -9,7 +9,10 @@ export default defineConfig({
   workers: 1,
   reporter: 'list',
   use: {
-    baseURL: 'http://localhost:4000',
+    // Point SERVICE_MANAGER_URL at an isolated instance to test without touching live services.
+    baseURL: process.env.SERVICE_MANAGER_URL ?? 'http://localhost:4000',
+    // Set when the browser build this Playwright version wants is not the one installed.
+    launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_PATH },
     trace: 'retain-on-failure',
   },
   projects: [
