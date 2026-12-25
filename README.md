@@ -86,11 +86,11 @@ To have Service Manager start automatically when Windows boots:
 - **Stop**: Click the stop button to stop a running service
 - **Restart**: Click the restart button to restart a running service
 - **View Output**: Click the expand button to see terminal output
-- **Edit**: Expand the service and click "Edit Settings"
+- **Open**: Click the service name to open its full screen view: Terminal, Settings and Change log
 
 ### Auto-start Configuration
 
-Toggle the "Auto-start" badge on any service card to configure whether it starts automatically when Service Manager launches.
+Open a service and toggle its "Auto-start" badge to configure whether it starts automatically when Service Manager launches.
 
 ### GPU pinning and the VRAM guard
 
@@ -158,7 +158,7 @@ same override row as `startOnBoot`, and it is off by default.
 
 | Fact | Where it lives | What sets it |
 |---|---|---|
-| "this profile wants the service resurrected" | `RunProfileService.autoRestart` | the Auto-restart toggle on the card / in Edit |
+| "this profile wants the service resurrected" | `RunProfileService.autoRestart` | the Auto-restart toggle in the service view |
 | "the box currently wants it running" | `Service.desiredStatus` | `running` on any start/restart, or the moment it is observed listening; `stopped` on a deliberate stop |
 
 The reconciler restarts a service only when **both** are true, so **pressing Stop keeps a
@@ -177,7 +177,7 @@ Every start truncates the service's run log, which used to erase the note explai
 death that preceded it. Service-Manager-authored notes are therefore also appended to a
 durable per-service history at `%TEMP%\service-manager\logs\service-<id>.events.log`, which
 nothing truncates. The newest entries are returned by `GET /api/services/[id]/output` as
-`events` and shown in the card's collapsible **Service Manager events** strip. A process
+`events` and shown in the collapsible **Service Manager events** strip on the service's Terminal tab. A process
 that exits now says so there, with its exit code and whether Service Manager asked it to
 stop — the difference between "you stopped it" and "it died on you".
 

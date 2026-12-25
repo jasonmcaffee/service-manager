@@ -455,6 +455,8 @@ impl AppState {
         let fresh = log.metadata().ok().and_then(|metadata| metadata.modified().ok()).and_then(|modified| SystemTime::now().duration_since(modified).ok()).is_some_and(|age| age <= NO_PORT_FRESHNESS);
         if should_adopt_no_port(service, fresh, self.processes.is_running(&service.id)) { self.processes.adopt(&service.id, None, ProcessKind::NoPortAdopted)?; }
         if !fresh && (service.status == "running" || self.processes.is_running(&service.id)) { self.processes.mark_stopped(service, "its log file stopped being written to")?; }
+        // A row saved as running by an earlier adoption, for a service that was asked to stop.
+        if fresh && service.status == "running" && service.desired_status == "stopped" && !self.processes.is_running(&service.id) { self.processes.mark_stopped(service, "it was asked to stop and has no process")?; }
         Ok(())
     }
 
