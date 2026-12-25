@@ -80,6 +80,44 @@ pub struct ProfileServiceSummary {
     pub port: Option<i64>,
 }
 
+/// Live progress of one profile switch, so the UI can show it instead of blocking on the request.
+///
+/// The switch used to run every stop and start inside the HTTP handler. On this box that is
+/// minutes of nvidia-smi probes, taskkills and process spawns, during which the caller had no
+/// active-profile answer at all - so the header kept showing the profile that was being left, and
+/// clicking again fired a SECOND switch that computed its plan against an already-mutated active
+/// row and restarted llama.cpp underneath the first one (task-1753).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSwitchStatus {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// Number of services the plan will act on.
+    pub total: usize,
+    /// Number of planned actions that have finished, successfully or not.
+    pub completed: usize,
+    /// Name of the service currently being acted on, while one is in flight.
+    pub current: Option<String>,
+    /// One entry per planned action, updated in place as it completes.
+    pub services: Vec<ProfileSwitchAction>,
+}
+
+/// One planned service action within a profile switch and how it turned out.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSwitchAction {
+    pub id: String,
+    pub name: String,
+    /// `stop`, `start` or `restart`.
+    pub action: String,
+    /// `pending`, `running`, `stopped`, `started`, `restarted` or `error`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Effective configuration captured in immutable revision history.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

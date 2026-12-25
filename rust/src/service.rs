@@ -4,7 +4,7 @@ use crate::error::{AppError, AppResult};
 use crate::gpu::{assert_vram_available, cuda_device_conflict, command_cuda_device, effective_cuda_device, gpu_sweep_could_reap, parse_cuda_devices, reap_owned_gpu_orphans};
 use crate::logging::{append_service_event, cap_all_run_logs, read_run_log_from, read_service_events, run_log_path, run_log_size};
 use crate::metrics::Metrics;
-use crate::models::{ConfigSnapshot, ProfileOverrideMutation, ProfileView, ServiceMutation, ServiceRow, ServiceView};
+use crate::models::{ConfigSnapshot, ProfileOverrideMutation, ProfileSwitchAction, ProfileSwitchStatus, ProfileView, ServiceMutation, ServiceRow, ServiceView};
 use crate::process::{ProcessKind, ProcessSupervisor};
 use crate::system::{ListenerSnapshot, ProcessTable, ensure_wsl_port_proxy, is_wsl_proxy_pid, snapshot_listeners, snapshot_process_table};
 use parking_lot::Mutex;
@@ -39,13 +39,18 @@ pub struct AppState {
     /// so "clear output" records where the caller cleared and reads from there, which is what the
     /// old in-memory ring buffer did. Reset on every start, when the log genuinely restarts.
     cleared_offsets: Arc<Mutex<HashMap<String, u64>>>,
+    /// The most recent profile switch and its progress, or None before the first one.
+    ///
+    /// Doubles as the concurrency guard: a switch whose `finished_at` is still None owns the
+    /// machine, and a second one is refused rather than interleaved (task-1753).
+    profile_switch: Arc<Mutex<Option<ProfileSwitchStatus>>>,
 }
 
 /// Opens persistence, adopts live services, performs guarded boot startup, and starts reconciliation.
 pub async fn initialize_state(config: AppConfig) -> anyhow::Result<AppState> {
     let database = Arc::new(Database::open(&config.database_path)?);
     let processes = ProcessSupervisor::new(config.clone(), database.clone());
-    let state = AppState { config, database, processes, metrics: Arc::new(Metrics::new()), boot_started: Arc::new(AtomicBool::new(false)), restart_state: Arc::new(Mutex::new(HashMap::new())), cleared_offsets: Arc::new(Mutex::new(HashMap::new())) };
+    let state = AppState { config, database, processes, metrics: Arc::new(Metrics::new()), boot_started: Arc::new(AtomicBool::new(false)), restart_state: Arc::new(Mutex::new(HashMap::new())), cleared_offsets: Arc::new(Mutex::new(HashMap::new())), profile_switch: Arc::new(Mutex::new(None)) };
     state.warn_when_dashboard_build_is_missing();
     state.reconcile_once().await.map_err(|error| anyhow::anyhow!(error.to_string()))?;
     if !state.config.passive && !state.config.skip_autostart {
@@ -266,17 +271,96 @@ impl AppState {
         Ok(())
     }
 
-    /// Switches active profiles, applying stops before starts while protecting terminal daemons.
+    /// Switches active profiles immediately and applies the stop-then-start plan in the background.
+    ///
+    /// Every stop and start used to run inside this request. On this box a full switch is minutes
+    /// of nvidia-smi probes, process-table snapshots, taskkills and spawns, so the caller got no
+    /// answer for the whole of it: the profile dropdown kept showing the profile being left even
+    /// though the active row had already flipped, and the service cards - which poll every two
+    /// seconds - moved underneath it. Clicking the dropdown again then passed the client's
+    /// "already active?" check and fired a SECOND switch, which computed its plan against the
+    /// already-mutated active row and restarted llama.cpp underneath the first switch's in-flight
+    /// start. That is task-1753's "llama.cpp just sat thinking forever".
+    ///
+    /// So the active profile is flipped and returned at once, the plan is computed ONCE, and a
+    /// background task applies it while `profile_switch_status` reports progress. A second switch
+    /// is refused with a conflict while one is still applying, rather than being interleaved.
     pub async fn switch_profile(&self, profile_id: &str) -> AppResult<serde_json::Value> {
         self.require_active_mode("switch profiles")?;
         let previous = self.database.active_profile()?.ok_or_else(|| AppError::Conflict("No active profile".into()))?;
         let next = self.database.get_profile(profile_id)?.ok_or_else(|| AppError::NotFound(format!("Profile not found: {profile_id}")))?;
         let actions = self.profile_actions(&previous, &next)?;
-        let profile = self.database.set_active_profile(profile_id)?;
-        let mut results = Vec::new();
-        for (service_id, action) in actions.into_iter().filter(|(_, action)| action == "stop") { results.push(self.apply_profile_action(&service_id, &action, &profile.name).await); }
-        for (service_id, action) in self.profile_actions(&previous, &next)?.into_iter().filter(|(_, action)| action != "stop") { results.push(self.apply_profile_action(&service_id, &action, &profile.name).await); }
-        Ok(serde_json::json!({"profile":profile,"startedServices":results}))
+        // Claimed before the active row moves, so a second click can never start a second plan.
+        self.claim_profile_switch(&next, &actions)?;
+        let profile = match self.database.set_active_profile(profile_id) {
+            Ok(profile) => profile,
+            Err(error) => { self.release_profile_switch(); return Err(error); }
+        };
+        let status = self.profile_switch_status();
+        let state = self.clone();
+        let plan = actions.clone();
+        let profile_name = profile.name.clone();
+        tokio::spawn(async move { state.apply_profile_plan(plan, &profile_name).await; });
+        Ok(serde_json::json!({"profile":profile,"startedServices":planned_service_results(&actions, &self.database),"switch":status,"applying":true}))
+    }
+
+    /// Records the plan as the in-flight switch, refusing to start a second one over the top.
+    ///
+    /// A claim older than `STALE_SWITCH_AFTER` is treated as finished. Without that a single
+    /// applier that never returned would refuse every future switch for the life of the process,
+    /// which is a worse failure than the interleaving this guard exists to prevent.
+    fn claim_profile_switch(&self, next: &ProfileView, actions: &[(String, String)]) -> AppResult<()> {
+        let mut slot = self.profile_switch.lock();
+        if let Some(existing) = slot.as_ref().filter(|status| status.finished_at.is_none() && !switch_claim_is_stale(status)) {
+            return Err(AppError::Conflict(format!("A switch to \"{}\" is still being applied ({} of {} services done). Wait for it to finish.", existing.profile_name, existing.completed, existing.total)));
+        }
+        let services = actions.iter().map(|(service_id, action)| ProfileSwitchAction {
+            id: service_id.clone(),
+            name: self.database.get_service(service_id).ok().flatten().map(|service| service.name).unwrap_or_else(|| service_id.clone()),
+            action: action.clone(),
+            status: "pending".into(),
+            error: None,
+        }).collect::<Vec<_>>();
+        *slot = Some(ProfileSwitchStatus { profile_id: next.id.clone(), profile_name: next.name.clone(), started_at: now_iso(), finished_at: None, total: services.len(), completed: 0, current: None, services });
+        Ok(())
+    }
+
+    /// Clears an unstarted claim when the switch could not be committed.
+    fn release_profile_switch(&self) {
+        let mut slot = self.profile_switch.lock();
+        if slot.as_ref().is_some_and(|status| status.finished_at.is_none()) { *slot = None; }
+    }
+
+    /// Returns the most recent profile switch and its progress, for the UI's switching indicator.
+    pub fn profile_switch_status(&self) -> Option<ProfileSwitchStatus> { self.profile_switch.lock().clone() }
+
+    /// Applies the planned stops, then the starts and restarts, recording progress as it goes.
+    ///
+    /// Stops run first so a card is free before anything is admitted against it, and each action is
+    /// isolated: one service failing to start must not abandon the rest of the profile.
+    /// @param actions - the plan computed once at switch time, as (service id, action) pairs
+    async fn apply_profile_plan(&self, actions: Vec<(String, String)>, profile_name: &str) {
+        let ordered = actions.iter().filter(|(_, action)| action == "stop").chain(actions.iter().filter(|(_, action)| action != "stop"));
+        for (service_id, action) in ordered {
+            self.note_switch_progress(service_id, "running", None);
+            let result = self.apply_profile_action(service_id, action, profile_name).await;
+            let error = result.get("error").and_then(|value| value.as_str()).map(str::to_owned);
+            let status = result.get("status").and_then(|value| value.as_str()).unwrap_or("error").to_owned();
+            self.note_switch_progress(service_id, &status, error);
+        }
+        let mut slot = self.profile_switch.lock();
+        if let Some(status) = slot.as_mut().filter(|status| status.finished_at.is_none()) { status.current = None; status.finished_at = Some(now_iso()); }
+    }
+
+    /// Updates one service's entry in the in-flight switch status.
+    /// @param outcome - `running` while in flight, then the action's own result status
+    fn note_switch_progress(&self, service_id: &str, outcome: &str, error: Option<String>) {
+        let mut slot = self.profile_switch.lock();
+        let Some(status) = slot.as_mut().filter(|status| status.finished_at.is_none()) else { return };
+        let Some(entry) = status.services.iter_mut().find(|entry| entry.id == service_id) else { return };
+        entry.status = outcome.to_owned();
+        entry.error = error;
+        if outcome == "running" { status.current = Some(entry.name.clone()); } else { status.completed += 1; }
     }
 
     /// Updates a profile override after reason and command-pin validation.
@@ -501,6 +585,33 @@ impl AppState {
             if result.is_ok() { state.healthy_since = Some(Instant::now()); } else { state.attempts += 1; state.next_attempt = Instant::now() + AUTO_RESTART_DELAYS[state.attempts.min(AUTO_RESTART_DELAYS.len() - 1)]; }
         }
     }
+}
+
+/// How long an unfinished switch claim is honoured before it is treated as abandoned.
+const STALE_SWITCH_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+
+/// Reports whether an unfinished switch claim is old enough to have been abandoned.
+fn switch_claim_is_stale(status: &ProfileSwitchStatus) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&status.started_at)
+        .map(|started| chrono::Utc::now().signed_duration_since(started.with_timezone(&chrono::Utc)) > STALE_SWITCH_AFTER)
+        .unwrap_or(true)
+}
+
+/// Formats the current instant the same way the rest of the API renders timestamps.
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Describes the plan a switch is about to apply, in the shape the response has always used.
+///
+/// The switch now returns before any of it has run, so these carry `pending` rather than a result;
+/// the finished outcomes are read from the switch status endpoint.
+/// @param actions - the (service id, action) plan computed at switch time
+fn planned_service_results(actions: &[(String, String)], database: &Database) -> Vec<serde_json::Value> {
+    actions.iter().map(|(service_id, action)| {
+        let name = database.get_service(service_id).ok().flatten().map(|service| service.name).unwrap_or_else(|| service_id.clone());
+        serde_json::json!({"id":service_id,"name":name,"action":action,"status":"pending"})
+    }).collect()
 }
 
 /// Selects boot retry candidates from active-profile intent and the latest runtime state.

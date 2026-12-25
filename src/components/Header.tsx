@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { Plus, Zap, Skull, ChevronDown, PlusCircle } from 'lucide-react'
+import { Plus, Zap, Skull, ChevronDown, PlusCircle, Loader2 } from 'lucide-react'
 import { RunProfile } from '@/types/service'
 
 interface HeaderProps {
@@ -10,6 +10,8 @@ interface HeaderProps {
   totalCount: number
   profiles: RunProfile[]
   activeProfile: RunProfile | null
+  isSwitchingProfile: boolean
+  switchProgress: string | null
   onSwitchProfile: (profileId: string) => void
   onCreateProfile: () => void
   onRenameProfile: (profileId: string, name: string) => void
@@ -21,6 +23,8 @@ export function Header({
   totalCount,
   profiles,
   activeProfile,
+  isSwitchingProfile,
+  switchProgress,
   onSwitchProfile,
   onCreateProfile,
   onRenameProfile,
@@ -85,12 +89,19 @@ export function Header({
               <div className="relative">
                 <button
                   onClick={() => setProfileDropdownOpen(!profileDropdownOpen)}
+                  disabled={isSwitchingProfile}
                   className="flex items-center gap-2 bg-surface-200/50 rounded-lg px-3 py-1.5 border border-zinc-800/50 text-sm text-zinc-200 hover:border-zinc-700 transition-colors"
                 >
                   <span className="text-zinc-400 text-xs">Profile:</span>
                   <span className="max-w-[160px] truncate">{activeProfile?.name ?? '…'}</span>
-                  <ChevronDown size={14} className="text-zinc-500 shrink-0" />
+                  {isSwitchingProfile ? <Loader2 size={14} className="text-accent shrink-0 animate-spin" /> : <ChevronDown size={14} className="text-zinc-500 shrink-0" />}
                 </button>
+
+                {isSwitchingProfile && switchProgress && (
+                  <div className="absolute top-full mt-1 left-0 whitespace-nowrap rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-400 shadow-lg">
+                    {switchProgress}
+                  </div>
+                )}
 
                 {profileDropdownOpen && (
                   <div className="absolute top-full mt-1 left-0 w-64 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl z-50 py-1">

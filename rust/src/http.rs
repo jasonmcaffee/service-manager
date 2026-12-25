@@ -25,6 +25,7 @@ pub fn build_application(state: AppState) -> Router {
         .route("/api/services/{id}/revisions/{revision_id}/revert", post(revert_revision))
         .route("/api/profiles", get(list_profiles).post(create_profile))
         .route("/api/profiles/active", get(active_profile).put(switch_profile))
+        .route("/api/profiles/switch-status", get(profile_switch_status))
         .route("/api/profiles/{id}", patch(rename_profile).delete(delete_profile))
         .route("/api/profiles/{id}/services/{service_id}", put(update_profile_override))
         .route("/api/kill-port", post(kill_port))
@@ -174,8 +175,19 @@ async fn active_profile(State(state): State<AppState>) -> AppResult<Json<Value>>
 #[serde(rename_all = "camelCase")]
 struct SwitchProfileBody { profile_id: String }
 
-/// Switches profiles with stop-before-start lifecycle ordering.
+/// Switches profiles, returning as soon as the active profile has moved.
+///
+/// The stop-before-start plan is applied in the background; poll `/api/profiles/switch-status` for
+/// its progress. Blocking the response on the whole plan is what left the UI's profile dropdown
+/// showing the old profile for minutes (task-1753).
 async fn switch_profile(State(state): State<AppState>, Json(body): Json<SwitchProfileBody>) -> AppResult<Json<Value>> { Ok(Json(state.switch_profile(&body.profile_id).await?)) }
+
+/// Reports the most recent profile switch and whether its plan is still being applied.
+async fn profile_switch_status(State(state): State<AppState>) -> Json<Value> {
+    let status = state.profile_switch_status();
+    let applying = status.as_ref().is_some_and(|value| value.finished_at.is_none());
+    Json(json!({"applying":applying,"switch":status}))
+}
 
 /// Renames one profile after validating non-empty text.
 async fn rename_profile(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<NameBody>) -> AppResult<Json<Value>> {

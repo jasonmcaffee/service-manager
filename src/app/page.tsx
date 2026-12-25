@@ -34,6 +34,16 @@ interface SortableServiceCardProps {
   onEditClick: (service: Service) => void
 }
 
+interface ProfileSwitchStatus {
+  applying: boolean
+  switch: {
+    profileName: string
+    completed: number
+    total: number
+    current: string | null
+  } | null
+}
+
 /** Wraps ServiceCard with dnd-kit sortable behaviour. Memoized to prevent sibling re-renders. */
 const SortableServiceCard = memo(function SortableServiceCard({ service, isCollapsed, onToggleCollapse, onUpdate, onPatch, onEditClick }: SortableServiceCardProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: service.id })
@@ -86,6 +96,7 @@ export default function Home() {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false)
   const [editingService, setEditingService] = useState<Service | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [profileSwitchStatus, setProfileSwitchStatus] = useState<ProfileSwitchStatus>({ applying: false, switch: null })
 
   const { orderedServices, setOrder } = useServiceOrder(services)
   const { isCollapsed, toggle: toggleCollapse } = useCollapsedServices()
@@ -124,6 +135,16 @@ export default function Home() {
     }
   }, [])
 
+  /** Refreshes the background profile application progress shown in the header. */
+  const fetchProfileSwitchStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/profiles/switch-status')
+      if (res.ok) setProfileSwitchStatus(await res.json())
+    } catch {
+      // The service list remains usable if the optional progress endpoint is unavailable.
+    }
+  }, [])
+
   useEffect(() => {
     const triggerStartup = async () => {
       try {
@@ -138,9 +159,14 @@ export default function Home() {
   useEffect(() => {
     fetchServices()
     fetchProfiles()
-    const interval = setInterval(fetchServices, 2000)
+    fetchProfileSwitchStatus()
+    const interval = setInterval(() => {
+      fetchServices()
+      fetchProfiles()
+      fetchProfileSwitchStatus()
+    }, 2000)
     return () => clearInterval(interval)
-  }, [fetchServices, fetchProfiles])
+  }, [fetchServices, fetchProfiles, fetchProfileSwitchStatus])
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event
@@ -152,18 +178,28 @@ export default function Home() {
   }
 
   const handleSwitchProfile = async (profileId: string) => {
+    if (profileSwitchStatus.applying) return
     try {
+      setProfileSwitchStatus({ applying: true, switch: null })
       const res = await fetch('/api/profiles/active', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ profileId }),
       })
       if (res.ok) {
-        await fetchProfiles()
-        await fetchServices()
+        const result = await res.json()
+        setActiveProfile(result.profile)
+        setProfiles(current => current.map(profile => ({ ...profile, isActive: profile.id === result.profile.id })))
+        setProfileSwitchStatus({ applying: result.applying, switch: result.switch })
+        await Promise.all([fetchProfiles(), fetchServices(), fetchProfileSwitchStatus()])
+      } else {
+        const result = await res.json()
+        throw new Error(result.error || 'Failed to switch profile')
       }
     } catch (error) {
       console.error('Failed to switch profile:', error)
+      setError(error instanceof Error ? error.message : 'Failed to switch profile')
+      await fetchProfileSwitchStatus()
     }
   }
 
@@ -227,6 +263,10 @@ export default function Home() {
         totalCount={services.length}
         profiles={profiles}
         activeProfile={activeProfile}
+        isSwitchingProfile={profileSwitchStatus.applying}
+        switchProgress={profileSwitchStatus.applying && profileSwitchStatus.switch
+          ? `Applying ${profileSwitchStatus.switch.profileName}: ${profileSwitchStatus.switch.completed}/${profileSwitchStatus.switch.total}${profileSwitchStatus.switch.current ? ` - ${profileSwitchStatus.switch.current}` : ''}`
+          : null}
         onSwitchProfile={handleSwitchProfile}
         onCreateProfile={handleCreateProfile}
         onRenameProfile={handleRenameProfile}
