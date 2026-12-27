@@ -151,13 +151,22 @@ pub fn parse_wsl_ss(output: &str) -> HashMap<u16, Vec<u32>> {
 }
 
 /// Captures PID, parent, name, and command line in one bounded CIM query.
+///
+/// PowerShell is told to write UTF-8. It wrote the old console encoding, so one process with an accent
+/// or a curly quote in its command line made the table unreadable and failed every start (task-3885).
 pub async fn snapshot_process_table() -> AppResult<ProcessTable> {
-    let script = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress -Depth 2";
+    let script = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress -Depth 2";
     let mut command = Command::new("powershell.exe");
     command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     let output = run_probe(command, "capturing Windows process table").await?;
     if !output.status.success() { return Err(AppError::internal("capturing Windows process table", "non-zero exit")); }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| AppError::internal("decoding Windows process table", error))?;
+    parse_process_table(&output.stdout)
+}
+
+/// Decodes the process list. A byte that is not UTF-8 is replaced, because no single process may hide the others.
+/// @param output - the JSON that PowerShell wrote
+fn parse_process_table(output: &[u8]) -> AppResult<ProcessTable> {
+    let value: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(output).trim_start_matches('\u{feff}')).map_err(|error| AppError::internal("decoding Windows process table", error))?;
     let rows = if value.is_array() { serde_json::from_value::<Vec<CimProcess>>(value) } else { serde_json::from_value::<CimProcess>(value).map(|row| vec![row]) }
         .map_err(|error| AppError::internal("decoding Windows processes", error))?;
     let mut table = ProcessTable::default();
@@ -320,6 +329,16 @@ fn parse_port_proxy_addresses(output: &str, port: u16) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One process with characters outside ASCII in its command line does not hide the others.
+    #[test]
+    fn a_process_table_with_other_characters_is_read() {
+        let row = |pid: u32, text: &[u8]| [format!("{{\"ProcessId\":{pid},\"ParentProcessId\":1,\"Name\":\"a.exe\",\"CommandLine\":\"").as_bytes(), text, b"\"}"].concat();
+        let output = [b"\xef\xbb\xbf[".to_vec(), row(7, "caf\u{e9} \u{201c}x\u{201d}".as_bytes()), b",".to_vec(), row(8, b"caf\x82"), b"]".to_vec()].concat();
+        let table = parse_process_table(&output).unwrap();
+        assert_eq!(table.command_by_pid[&7], "caf\u{e9} \u{201c}x\u{201d}");
+        assert_eq!(table.command_by_pid.len(), 2);
+    }
 
     /// Exact parsing must never match port 80 against an 8080 listener.
     #[test]
