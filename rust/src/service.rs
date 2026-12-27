@@ -4,8 +4,8 @@ use crate::error::{AppError, AppResult};
 use crate::gpu::{assert_vram_available, cuda_device_conflict, command_cuda_device, effective_cuda_device, gpu_sweep_could_reap, parse_cuda_devices, reap_owned_gpu_orphans};
 use crate::logging::{append_service_event, cap_all_run_logs, read_run_log_from, read_service_events, run_log_path, run_log_size};
 use crate::metrics::Metrics;
-use crate::models::{ConfigSnapshot, ProfileOverrideMutation, ProfileSwitchAction, ProfileSwitchStatus, ProfileView, ServiceMutation, ServiceRow, ServiceView};
-use crate::process::{ProcessKind, ProcessSupervisor};
+use crate::models::{ConfigSnapshot, ProfileOverrideMutation, ProfileServiceView, ProfileSwitchAction, ProfileSwitchStatus, ProfileView, ServiceMutation, ServiceRow, ServiceView};
+use crate::process::{ProcessKind, ProcessSupervisor, wrapper_process};
 use crate::system::{ListenerSnapshot, ProcessTable, ensure_wsl_port_proxy, is_wsl_proxy_pid, snapshot_listeners, snapshot_process_table};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -13,7 +13,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::time::sleep;
 
-const NO_PORT_FRESHNESS: Duration = Duration::from_secs(30 * 60);
+const NO_PORT_RETRY: Duration = Duration::from_secs(30 * 60);
 const AUTO_RESTART_DELAYS: [Duration; 6] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(300)];
 const BOOT_RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(90), Duration::from_secs(180)];
 
@@ -336,12 +336,12 @@ impl AppState {
 
     /// Applies the planned stops, then the starts and restarts, recording progress as it goes.
     ///
-    /// Stops run first so a card is free before anything is admitted against it, and each action is
-    /// isolated: one service failing to start must not abandon the rest of the profile.
+    /// Stops run first, then restarts, then starts, so a card is free before anything is admitted
+    /// against it: a restart may take a service off the card that a start needs (task-3885). Each action
+    /// is isolated: one service failing to start must not abandon the rest of the profile.
     /// @param actions - the plan computed once at switch time, as (service id, action) pairs
     async fn apply_profile_plan(&self, actions: Vec<(String, String)>, profile_name: &str) {
-        let ordered = actions.iter().filter(|(_, action)| action == "stop").chain(actions.iter().filter(|(_, action)| action != "stop"));
-        for (service_id, action) in ordered {
+        for (service_id, action) in &ordered_profile_plan(actions) {
             self.note_switch_progress(service_id, "running", None);
             let result = self.apply_profile_action(service_id, action, profile_name).await;
             let error = result.get("error").and_then(|value| value.as_str()).map(str::to_owned);
@@ -432,7 +432,7 @@ impl AppState {
 
     /// Reconciles one service against a shared listener snapshot and claim set.
     fn reconcile_service(&self, service: &ServiceRow, snapshot: &ListenerSnapshot, table: &ProcessTable, claimed_ports: &mut HashSet<u16>, claimed_pids: &mut HashSet<(ProcessKind, u32)>) -> AppResult<()> {
-        let Some(port) = service.port.and_then(|value| u16::try_from(value).ok()) else { return self.reconcile_no_port(service) };
+        let Some(port) = service.port.and_then(|value| u16::try_from(value).ok()) else { return self.reconcile_no_port(service, table) };
         if self.processes.status(&service.id).is_some_and(|process| process.kind == ProcessKind::Spawned && process.status == "running") { claimed_ports.insert(port); return Ok(()); }
         if claimed_ports.contains(&port) { return self.processes.mark_stopped(service, "another service claimed its port first") }
         let candidate = listener_candidate(service, port, snapshot, table);
@@ -447,17 +447,24 @@ impl AppState {
         Ok(())
     }
 
-    /// Reconciles a no-port service by the existing 30-minute run-log freshness rule.
+    /// Reconciles a service without a port by its wrapper process.
     ///
-    /// A service somebody stopped is never adopted back, see `should_adopt_no_port`.
-    fn reconcile_no_port(&self, service: &ServiceRow) -> AppResult<()> {
-        let log = run_log_path(&self.config.runtime_root, &service.id);
-        let fresh = log.metadata().ok().and_then(|metadata| metadata.modified().ok()).and_then(|modified| SystemTime::now().duration_since(modified).ok()).is_some_and(|age| age <= NO_PORT_FRESHNESS);
-        if should_adopt_no_port(service, fresh, self.processes.is_running(&service.id)) { self.processes.adopt(&service.id, None, ProcessKind::NoPortAdopted)?; }
-        if !fresh && (service.status == "running" || self.processes.is_running(&service.id)) { self.processes.mark_stopped(service, "its log file stopped being written to")?; }
-        // A row saved as running by an earlier adoption, for a service that was asked to stop.
-        if fresh && service.status == "running" && service.desired_status == "stopped" && !self.processes.is_running(&service.id) { self.processes.mark_stopped(service, "it was asked to stop and has no process")?; }
-        Ok(())
+    /// The age of its log used to decide. A NInfer that had died was then shown as running for 30
+    /// minutes, and one that had been quiet for 30 minutes as stopped, so a profile switch left it on
+    /// the card (task-3885). The exit watcher already follows a service that this manager started.
+    fn reconcile_no_port(&self, service: &ServiceRow, table: &ProcessTable) -> AppResult<()> {
+        let tracked = self.processes.status(&service.id);
+        let running = tracked.as_ref().is_some_and(|process| process.status == "running");
+        if running && tracked.as_ref().is_some_and(|process| process.kind == ProcessKind::Spawned) { return Ok(()); }
+        // An empty table means the probe failed, which says nothing about the service.
+        if table.command_by_pid.is_empty() { return Ok(()); }
+        // Read again, because a stop can have run since this pass listed the services.
+        let wanted = self.database.get_service(&service.id)?.is_some_and(|current| current.desired_status != "stopped");
+        match no_port_process(wanted, wrapper_process(&service.id, table)) {
+            Some(pid) if !running || tracked.is_some_and(|process| process.pid != Some(pid)) => self.processes.adopt(&service.id, Some(pid), ProcessKind::NoPortAdopted),
+            None if running || service.status == "running" => self.processes.mark_stopped(service, "it has no process any more"),
+            _ => Ok(()),
+        }
     }
 
     /// Starts a background reconcile loop whose ticks never overlap.
@@ -552,11 +559,8 @@ impl AppState {
             let prior = previous_map.get(service.id.as_str());
             let after = next_map.get(service.id.as_str());
             let running = self.processes.is_running(&service.id);
-            let changed = prior.and_then(|entry| entry.cuda_device.as_ref()) != after.and_then(|entry| entry.cuda_device.as_ref());
-            let prior_managed = prior.is_some_and(|entry| entry.start_on_boot);
-            let next_managed = after.is_some_and(|entry| entry.start_on_boot);
-            let action = if running && prior_managed && !next_managed { "stop" } else if running && changed && next_managed { "restart" } else if !running && next_managed { "start" } else { "noop" };
-            (action != "noop").then(|| (service.id, action.into()))
+            let action = profile_action(running, prior.copied(), after.copied())?;
+            Some((service.id, action.into()))
         }).collect())
     }
 
@@ -564,8 +568,24 @@ impl AppState {
     async fn apply_profile_action(&self, service_id: &str, action: &str, profile_name: &str) -> serde_json::Value {
         let service_name = self.database.get_service(service_id).ok().flatten().map(|service| service.name).unwrap_or_else(|| service_id.into());
         let _ = append_service_event(&self.config.runtime_root, service_id, &format!("Profile switch: performing {action} (switching to profile \"{profile_name}\")."));
-        let result = match action { "stop" => self.stop_service(service_id).await, "start" => self.start_service(service_id).await, "restart" => self.restart_service(service_id).await, _ => Ok(serde_json::json!({})) };
+        let result = match action { "stop" => self.stop_service(service_id).await, "start" => self.start_when_card_is_free(service_id).await, "restart" => match self.stop_service(service_id).await { Ok(_) => self.start_when_card_is_free(service_id).await, Err(error) => Err(error) }, _ => Ok(serde_json::json!({})) };
         match result { Ok(_) => serde_json::json!({"id":service_id,"name":service_name,"status":format!("{action}ed")}), Err(error) => serde_json::json!({"id":service_id,"name":service_name,"status":"error","error":error.to_string()}) }
+    }
+
+    /// Starts a service of a profile switch once its card has the memory it needs.
+    ///
+    /// The services that the switch has just stopped can take some seconds to give their memory back,
+    /// longest for one inside WSL, and a start that is refused meanwhile is not tried again. After
+    /// `SWITCH_MEMORY_WAIT` the start is made anyway and reports its own refusal (task-3885).
+    /// @param service_id - the service to start
+    async fn start_when_card_is_free(&self, service_id: &str) -> AppResult<serde_json::Value> {
+        let deadline = Instant::now() + SWITCH_MEMORY_WAIT;
+        while let Some(service) = self.database.get_service(service_id)?.filter(|_| !self.processes.is_running(service_id) && Instant::now() < deadline) {
+            let registered = self.database.active_override(service_id)?.and_then(|entry| entry.cuda_device);
+            if assert_vram_available(&service, registered.as_deref(), &HashMap::new()).await.is_ok() { break; }
+            sleep(Duration::from_secs(1)).await;
+        }
+        self.start_service(service_id).await
     }
 
     /// Supervises opted-in services with bounded backoff after reconciliation settles their state.
@@ -580,6 +600,8 @@ impl AppState {
                 continue;
             }
             if !auto_restart.contains(service.id.as_str()) || service.desired_status != "running" { self.restart_state.lock().remove(&service.id); continue; }
+            let log_age = run_log_path(&self.config.runtime_root, &service.id).metadata().ok().and_then(|metadata| metadata.modified().ok()).and_then(|modified| SystemTime::now().duration_since(modified).ok());
+            if no_port_restart_waits(service, log_age) { continue; }
             let due = { let mut states = self.restart_state.lock(); let state = states.entry(service.id.clone()).or_insert(RestartState { attempts: 0, next_attempt: Instant::now() + AUTO_RESTART_DELAYS[0], healthy_since: None }); if state.healthy_since.take().is_some() { state.next_attempt = Instant::now() + AUTO_RESTART_DELAYS[state.attempts.min(AUTO_RESTART_DELAYS.len() - 1)]; } Instant::now() >= state.next_attempt };
             if !due { continue; }
             let _ = append_service_event(&self.config.runtime_root, &service.id, "Auto-restart attempt after unexpected stop.");
@@ -589,6 +611,34 @@ impl AppState {
             if result.is_ok() { state.healthy_since = Some(Instant::now()); } else { state.attempts += 1; state.next_attempt = Instant::now() + AUTO_RESTART_DELAYS[state.attempts.min(AUTO_RESTART_DELAYS.len() - 1)]; }
         }
     }
+}
+
+/// How long a start in a profile switch waits for the stopped services to give their memory back.
+const SWITCH_MEMORY_WAIT: Duration = Duration::from_secs(60);
+
+/// Decides what a profile switch does with one service, or `None` for nothing.
+///
+/// A running service whose card differs between the two profiles is restarted even when neither
+/// profile starts it at boot. It used to stay on its old card, so a language model that needed that
+/// card could not start (task-3885).
+/// @param running - whether the service runs now
+/// @param prior - its settings in the profile that is left
+/// @param after - its settings in the profile that comes
+fn profile_action(running: bool, prior: Option<&ProfileServiceView>, after: Option<&ProfileServiceView>) -> Option<&'static str> {
+    let card = |entry: Option<&ProfileServiceView>| entry.and_then(|entry| entry.cuda_device.clone());
+    let (prior_managed, next_managed) = (prior.is_some_and(|entry| entry.start_on_boot), after.is_some_and(|entry| entry.start_on_boot));
+    let changed = card(prior) != card(after);
+    let moved = changed && card(prior).is_some() && card(after).is_some();
+    if running && prior_managed && !next_managed { return Some("stop"); }
+    if running && (changed && next_managed || moved) { return Some("restart"); }
+    (!running && next_managed).then_some("start")
+}
+
+/// Puts a switch plan in the order that frees cards first: stops, restarts, starts.
+/// @param actions - (service id, action) pairs
+fn ordered_profile_plan(mut actions: Vec<(String, String)>) -> Vec<(String, String)> {
+    actions.sort_by_key(|(_, action)| match action.as_str() { "stop" => 0, "restart" => 1, _ => 2 });
+    actions
 }
 
 /// How long an unfinished switch claim is honoured before it is treated as abandoned.
@@ -618,15 +668,22 @@ fn planned_service_results(actions: &[(String, String)], database: &Database) ->
     }).collect()
 }
 
-/// Decides whether a no-port service with a recently written run log counts as running.
+/// Chooses the process that shows a service without a port is running.
 ///
-/// Stopping a service writes its last lines to the same run log, so for the next 30 minutes the
-/// log looks fresh. Adopting on freshness alone showed a stopped NInfer as running and turned its
-/// next Start click into a Stop (task-3767). A service whose desired status is `stopped` stays stopped.
-/// @param log_is_fresh - whether the run log was written inside the freshness window
-/// @param is_running - whether the service is already tracked as running
-fn should_adopt_no_port(service: &ServiceRow, log_is_fresh: bool, is_running: bool) -> bool {
-    log_is_fresh && !is_running && service.desired_status != "stopped"
+/// A service that was asked to stop is never adopted back (task-3767).
+/// @param wanted - whether the service is meant to run
+/// @param wrapper - its wrapper process, if there is one
+fn no_port_process(wanted: bool, wrapper: Option<u32>) -> Option<u32> {
+    wrapper.filter(|_| wanted)
+}
+
+/// Whether an automatic restart of a service without a port has to wait.
+///
+/// One that ends at once at every start is tried again every 30 minutes. Its last start is the last
+/// time its log was written.
+/// @param log_age - how long ago its log was written, when it has one
+fn no_port_restart_waits(service: &ServiceRow, log_age: Option<Duration>) -> bool {
+    service.port.is_none() && log_age.is_some_and(|age| age <= NO_PORT_RETRY)
 }
 
 /// Selects boot retry candidates from active-profile intent and the latest runtime state.
@@ -715,6 +772,33 @@ mod tests {
         ProfileView { id: "balanced".into(), name: "Balanced".into(), is_active: true, created_at: "2026-01-01T00:00:00.000Z".into(), updated_at: "2026-01-01T00:00:00.000Z".into(), services }
     }
 
+    /// Builds one service's settings in a profile.
+    fn fixture_entry(card: Option<&str>, start_on_boot: bool) -> ProfileServiceView {
+        ProfileServiceView { id: "entry".into(), profile_id: "profile".into(), service_id: "service".into(), cuda_device: card.map(Into::into), start_on_boot, auto_restart: false, service: ProfileServiceSummary { name: "service".into(), port: None } }
+    }
+
+    /// A switch moves a running service whose card differs, also when no profile starts it at boot.
+    #[test]
+    fn a_switch_restarts_a_running_service_whose_card_changes() {
+        let on = |card, boot| fixture_entry(Some(card), boot);
+        assert_eq!(profile_action(true, Some(&on("1", false)), Some(&on("0", false))), Some("restart"));
+        assert_eq!(profile_action(false, Some(&on("1", false)), Some(&on("0", false))), None);
+        assert_eq!(profile_action(true, Some(&on("1", false)), Some(&on("1", false))), None);
+        assert_eq!(profile_action(true, Some(&on("1", false)), Some(&fixture_entry(None, false))), None);
+        assert_eq!(profile_action(true, Some(&on("1", false)), None), None);
+        assert_eq!(profile_action(true, Some(&on("1", true)), Some(&on("0", false))), Some("stop"));
+        assert_eq!(profile_action(true, Some(&on("1", true)), Some(&on("0", true))), Some("restart"));
+        assert_eq!(profile_action(false, None, Some(&on("0", true))), Some("start"));
+    }
+
+    /// Gaming to Balanced: the small model stops, speech leaves the card, then the large model starts.
+    #[test]
+    fn a_switch_frees_cards_before_it_starts_anything() {
+        let plan = [("large model", "start"), ("speech", "restart"), ("small model", "stop"), ("whisper", "start")].map(|(id, action)| (id.to_owned(), action.to_owned())).to_vec();
+        let order = ordered_profile_plan(plan).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(order, ["small model", "speech", "large model", "whisper"]);
+    }
+
     /// Reasons must carry enough incident context to remain useful later.
     #[test]
     fn reason_validation_rejects_short_or_single_word_text() {
@@ -740,13 +824,28 @@ mod tests {
         assert_eq!(boot_retry_candidates(&services, &profile, &running), vec!["retry"]);
     }
 
-    /// A stopped no-port service is not adopted back because its final log lines are recent.
+    /// A service without a port runs while its wrapper runs, and a deliberate stop is respected.
     #[test]
-    fn no_port_adoption_respects_a_deliberate_stop() {
-        assert!(!should_adopt_no_port(&fixture_service("stopped", "stopped", false), true, false));
-        assert!(should_adopt_no_port(&fixture_service("wanted", "running", false), true, false));
-        assert!(!should_adopt_no_port(&fixture_service("wanted", "running", false), false, false));
-        assert!(!should_adopt_no_port(&fixture_service("wanted", "running", false), true, true));
+    fn a_service_without_a_port_is_judged_by_its_wrapper() {
+        let mut table = ProcessTable::default();
+        for (pid, name, command) in [(7, "cmd.exe", "\"cmd.exe\" /d /s /c C:\\Temp\\service-abc.bat"), (8, "cmd.exe", "cmd /c call C:\\Temp\\service-def-cmd.bat"), (9, "pwsh.exe", "pwsh -c type service-ghi.bat")] {
+            table.name_by_pid.insert(pid, name.into());
+            table.command_by_pid.insert(pid, command.into());
+        }
+        assert_eq!(["abc", "def", "ghi"].map(|id| wrapper_process(id, &table)), [Some(7), None, None]);
+        assert_eq!(no_port_process(true, Some(7)), Some(7));
+        assert_eq!(no_port_process(false, Some(7)), None);
+        assert_eq!(no_port_process(true, None), None);
+    }
+
+    /// A service without a port that ends at every start is not started again every few seconds.
+    #[test]
+    fn a_failing_service_without_a_port_is_retried_slowly() {
+        let service = ServiceRow { port: None, ..fixture_service("site", "running", false) };
+        assert!(no_port_restart_waits(&service, Some(Duration::from_secs(60))));
+        assert!(!no_port_restart_waits(&service, Some(Duration::from_secs(31 * 60))));
+        assert!(!no_port_restart_waits(&service, None));
+        assert!(!no_port_restart_waits(&fixture_service("web", "running", false), Some(Duration::from_secs(60))));
     }
 
     /// Windows services prefer a Windows listener and fall back to a real WSL listener.

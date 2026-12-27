@@ -148,6 +148,8 @@ impl ProcessSupervisor {
             match (process.kind, process.wrapper_pid.or(process.pid)) {
                 (ProcessKind::WslAdopted, Some(pid)) => terminate_wsl_pid(pid).await?,
                 (ProcessKind::Spawned, Some(pid)) => terminate_windows_pid(pid, true).await?,
+                // A service without a port is adopted by its wrapper, which has to end with its tree.
+                (ProcessKind::NoPortAdopted, _) => self.reap_stale_wrappers(&service.id).await?,
                 (_, Some(pid)) => self.terminate_adopted_windows(service, pid).await?,
                 (_, None) => {}
             }
@@ -339,6 +341,15 @@ impl ProcessSupervisor {
         if self.config.passive { return Err(AppError::Conflict(format!("Passive shadow mode cannot {action}."))); }
         Ok(())
     }
+}
+
+/// Finds the wrapper process of a service by the name of the script that only this service has.
+/// @param service_id - the service
+/// @param table - the processes that run now
+pub fn wrapper_process(service_id: &str, table: &ProcessTable) -> Option<u32> {
+    let marker = format!("service-{service_id}.bat").to_ascii_lowercase();
+    let is_wrapper = |pid: &u32| table.name_by_pid.get(pid).is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"));
+    table.command_by_pid.iter().find(|(pid, command)| is_wrapper(pid) && command.to_ascii_lowercase().contains(&marker)).map(|(pid, _)| *pid)
 }
 
 /// Renders a process exit code for a human reading the service's event history.

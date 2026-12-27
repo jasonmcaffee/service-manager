@@ -145,6 +145,23 @@ service-manager/
 └── package.json
 ```
 
+## What a profile switch does (task-3885)
+
+A switch compares the profile that is left with the profile that comes, and does this with each service:
+
+| Service | Action |
+|---|---|
+| runs, starts on boot only in the profile that is left | stop |
+| runs, and its GPU differs between the two profiles | restart, also when neither profile starts it on boot |
+| does not run, starts on boot in the profile that comes | start |
+| anything else | nothing |
+
+All stops run first, then all restarts, then all starts, so a card is free before a model needs it. A
+start waits up to 60 seconds for the memory that `minFreeVramMb` asks for.
+
+A service without a port counts as running while its wrapper process (`service-<id>.bat`) runs. The age
+of its log is not used for this.
+
 ## Auto-restart (task-1593)
 
 `startOnBoot` fires exactly once — when Service Manager itself boots. The reconciler that
@@ -167,6 +184,8 @@ go through `stopService`. The desired status is re-read at the moment of decisio
 Stop that lands mid-tick still wins. Attempts back off 5s → 15s → 30s → 1m → 2m → 5m and
 the counter resets once the service has stayed up for two minutes. An auto-restart is the
 same guarded start the Start button performs, VRAM admission included.
+
+A service without a port is restarted at most every 30 minutes, counted from the last line in its log.
 
 The boot-retry sweep respects `desiredStatus` too: it exists to retry a start that *failed*,
 not to undo a Stop somebody made in the minutes after a manager boot.
