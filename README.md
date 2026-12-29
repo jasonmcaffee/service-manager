@@ -100,6 +100,15 @@ Manager reads `nvidia-smi` and refuses the start with a 409 if the card does not
 `minFreeVramMb` + 512 MB free, naming the service that is holding it. The guard fails **open** —
 no pin, no requirement, or no `nvidia-smi` means the service starts as before.
 
+**A service can give its GPU memory to others (task-3945).** Set `gpuUnloadUrl` on a service that can free its memory
+on request, for example `http://127.0.0.1:8141/unload?force=1`. Only a loopback address is accepted. When a start would
+be refused for lack of memory, Service Manager sends a `POST` to that address of each running service that is marked and
+uses the card that is short, waits up to 15 seconds for the memory, and then decides again. The service that gave way
+is not started again while the other one starts (until its port answers, at most 3 minutes) and for 60 seconds after: a
+start in that time gets a 409. `GET /api/gpu-yields` lists the services that are held back, with
+`until` as null while the other service still starts. A restart of Service Manager forgets the holds. In a profile
+switch, the marked services are asked when the memory has not come back after 10 seconds.
+
 **The start command is the source of truth for which GPU a service runs on.** If a command
 hard-codes a device — `CUDA_VISIBLE_DEVICES=1`, `--cuda-device 0`, or llama.cpp's `-dev cuda1` —
 that pin wins over the registered `cudaDevice`, because it is the card the process actually gets.
@@ -154,7 +163,7 @@ A switch compares the profile that is left with the profile that comes, and does
 | runs, starts on boot only in the profile that is left | stop |
 | runs, and its GPU differs between the two profiles | restart, also when neither profile starts it on boot |
 | does not run, starts on boot in the profile that comes | start |
-| anything else | nothing |
+| anything else, such as a service that starts only on request | nothing |
 
 All stops run first, then all restarts, then all starts, so a card is free before a model needs it. A
 start waits up to 60 seconds for the memory that `minFreeVramMb` asks for.
@@ -213,6 +222,7 @@ stop — the difference between "you stopped it" and "it died on you".
 | GET | `/api/services/[id]/output` | Get service output |
 | DELETE | `/api/services/[id]/output` | Clear service output |
 | POST | `/api/services/startup` | Start all auto-start services |
+| GET | `/api/gpu-yields` | The services that gave their GPU memory to another one and may not start yet |
 
 ## Tech Stack
 

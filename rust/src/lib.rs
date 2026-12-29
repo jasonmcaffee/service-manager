@@ -2,6 +2,7 @@ mod config;
 mod db;
 mod error;
 mod gpu;
+mod gpu_yield;
 mod http;
 mod logging;
 mod metrics;

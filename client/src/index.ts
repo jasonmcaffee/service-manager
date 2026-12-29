@@ -42,6 +42,8 @@ export interface ConfigSnapshot {
   noPort: boolean
   wsl: boolean
   minFreeVramMb: number | null
+  /** Loopback address that frees the GPU memory. A service that has one gives way to others. */
+  gpuUnloadUrl?: string | null
   profileId: string | null
   profileName: string | null
   cudaDevice: string | null
@@ -73,6 +75,8 @@ export interface UpdateServiceFields {
   noPort?: boolean
   wsl?: boolean
   minFreeVramMb?: number | null
+  /** Loopback address that frees the GPU memory. A service that has one gives way to others. */
+  gpuUnloadUrl?: string | null
   cudaDevice?: string | null
   startOnBoot?: boolean
 }

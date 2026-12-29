@@ -19,6 +19,20 @@ pub struct ServiceRow {
     pub desired_status: String,
     pub created_at: String,
     pub updated_at: String,
+    /// The address that makes the service give its GPU memory back. A service that has one gives way to others.
+    pub gpu_unload_url: Option<String>,
+}
+
+/// One service that gave its GPU memory to another one and may not start yet.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuYieldView {
+    pub service_id: String,
+    pub service_name: String,
+    pub for_service_id: String,
+    pub for_service_name: String,
+    /// When it may start again, or null while the other service still starts.
+    pub until: Option<String>,
 }
 
 /// Hydrated service response consumed by the existing React UI and API clients.
@@ -37,6 +51,7 @@ pub struct ServiceView {
     pub cuda_device_source: String,
     pub cuda_device_conflict: Option<String>,
     pub min_free_vram_mb: Option<i64>,
+    pub gpu_unload_url: Option<String>,
     pub start_on_boot: bool,
     pub auto_restart: bool,
     pub pid: Option<i64>,
@@ -135,6 +150,8 @@ pub struct ConfigSnapshot {
     pub start_on_boot: bool,
     #[serde(default)]
     pub auto_restart: bool,
+    #[serde(default)]
+    pub gpu_unload_url: Option<String>,
 }
 
 /// One decoded immutable configuration revision.
@@ -172,6 +189,8 @@ pub struct ServiceMutation {
     pub cuda_device: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub min_free_vram_mb: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_field")]
+    pub gpu_unload_url: Option<Option<String>>,
     pub start_on_boot: Option<bool>,
     pub auto_restart: Option<bool>,
     pub reason: Option<String>,

@@ -28,6 +28,7 @@ pub fn build_application(state: AppState) -> Router {
         .route("/api/profiles/switch-status", get(profile_switch_status))
         .route("/api/profiles/{id}", patch(rename_profile).delete(delete_profile))
         .route("/api/profiles/{id}/services/{service_id}", put(update_profile_override))
+        .route("/api/gpu-yields", get(list_gpu_yields))
         .route("/api/kill-port", post(kill_port))
         .nest_service("/_next/static", ServeDir::new(static_root))
         .fallback(any(static_fallback))
@@ -207,6 +208,9 @@ async fn update_profile_override(State(state): State<AppState>, Path((id, servic
     let (reason, author) = change_context(&headers, &query, body.reason.as_deref(), body.author.as_deref());
     Ok(Json(state.update_profile_override(&id, &service_id, &body, &reason, &author)?))
 }
+
+/// Lists the services that gave their GPU memory to another service and may not start yet.
+async fn list_gpu_yields(State(state): State<AppState>) -> Json<Value> { Json(json!(state.gpu_yields.active())) }
 
 #[derive(Deserialize)]
 struct KillPortBody { port: i64 }

@@ -392,7 +392,7 @@ mod tests {
 
     /// Builds a minimal owner service for process-guard tests.
     fn owner_service() -> ServiceRow {
-        ServiceRow { id: "owner".into(), name: "Fixture".into(), description: None, command: "fixture.exe".into(), port: Some(45000), no_port: false, wsl: false, cuda_device: None, min_free_vram_mb: None, start_on_boot: false, pid: None, status: "running".into(), desired_status: "running".into(), created_at: String::new(), updated_at: String::new() }
+        ServiceRow { id: "owner".into(), name: "Fixture".into(), description: None, command: "fixture.exe".into(), port: Some(45000), no_port: false, wsl: false, cuda_device: None, min_free_vram_mb: None, start_on_boot: false, pid: None, status: "running".into(), desired_status: "running".into(), created_at: String::new(), updated_at: String::new(), gpu_unload_url: None }
     }
 
     /// A PowerShell service command is detected without misreading an inline call from a batch file.

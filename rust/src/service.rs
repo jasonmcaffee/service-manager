@@ -2,6 +2,7 @@ use crate::config::AppConfig;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::gpu::{assert_vram_available, cuda_device_conflict, command_cuda_device, effective_cuda_device, gpu_sweep_could_reap, parse_cuda_devices, reap_owned_gpu_orphans};
+use crate::gpu_yield::{GpuYields, validate_unload_url};
 use crate::logging::{append_service_event, cap_all_run_logs, read_run_log_from, read_service_events, run_log_path, run_log_size};
 use crate::metrics::Metrics;
 use crate::models::{ConfigSnapshot, ProfileOverrideMutation, ProfileServiceView, ProfileSwitchAction, ProfileSwitchStatus, ProfileView, ServiceMutation, ServiceRow, ServiceView};
@@ -44,13 +45,15 @@ pub struct AppState {
     /// Doubles as the concurrency guard: a switch whose `finished_at` is still None owns the
     /// machine, and a second one is refused rather than interleaved (task-1753).
     profile_switch: Arc<Mutex<Option<ProfileSwitchStatus>>>,
+    /// The services that gave their GPU memory to another one and may not start yet (task-3945).
+    pub gpu_yields: Arc<GpuYields>,
 }
 
 /// Opens persistence, adopts live services, performs guarded boot startup, and starts reconciliation.
 pub async fn initialize_state(config: AppConfig) -> anyhow::Result<AppState> {
     let database = Arc::new(Database::open(&config.database_path)?);
     let processes = ProcessSupervisor::new(config.clone(), database.clone());
-    let state = AppState { config, database, processes, metrics: Arc::new(Metrics::new()), boot_started: Arc::new(AtomicBool::new(false)), restart_state: Arc::new(Mutex::new(HashMap::new())), cleared_offsets: Arc::new(Mutex::new(HashMap::new())), profile_switch: Arc::new(Mutex::new(None)) };
+    let state = AppState { config, database, processes, metrics: Arc::new(Metrics::new()), boot_started: Arc::new(AtomicBool::new(false)), restart_state: Arc::new(Mutex::new(HashMap::new())), cleared_offsets: Arc::new(Mutex::new(HashMap::new())), profile_switch: Arc::new(Mutex::new(None)), gpu_yields: Arc::new(GpuYields::default()) };
     state.warn_when_dashboard_build_is_missing();
     state.reconcile_once().await.map_err(|error| anyhow::anyhow!(error.to_string()))?;
     if !state.config.passive && !state.config.skip_autostart {
@@ -83,6 +86,7 @@ impl AppState {
     /// Creates a validated service and returns the same hydrated shape as subsequent reads.
     pub fn create_service(&self, mutation: &ServiceMutation, reason: &str, author: &str) -> AppResult<ServiceView> {
         validate_reason(reason, "create service")?;
+        validate_unload_url(mutation.gpu_unload_url.as_ref().and_then(|value| value.as_deref()))?;
         validate_port(mutation.port.flatten())?;
         self.assert_unique_port(mutation.port.flatten(), None)?;
         validate_cuda_registration(mutation.cuda_device.as_ref().and_then(|value| value.as_deref()), mutation.command.as_deref().unwrap_or_default())?;
@@ -94,6 +98,7 @@ impl AppState {
     /// Applies a validated partial update and preserves runtime state.
     pub fn update_service(&self, service_id: &str, mutation: &ServiceMutation, reason: &str, author: &str) -> AppResult<ServiceView> {
         validate_reason(reason, "update service")?;
+        validate_unload_url(mutation.gpu_unload_url.as_ref().and_then(|value| value.as_deref()))?;
         let current = self.database.get_service(service_id)?.ok_or_else(|| AppError::NotFound("Service not found".into()))?;
         validate_port(mutation.port.flatten())?;
         self.assert_unique_port(mutation.port.flatten(), Some(service_id))?;
@@ -131,9 +136,22 @@ impl AppState {
     }
 
     /// Starts a service after exact-port, owned-orphan, and VRAM admission checks.
+    ///
+    /// Services marked with `gpuUnloadUrl` give their memory back before a start is refused for lack
+    /// of it, and stay off the card while this one starts and for a while after (task-3945).
     pub async fn start_service(&self, service_id: &str) -> AppResult<serde_json::Value> {
         self.require_active_mode("start services")?;
         let service = self.database.get_service(service_id)?.ok_or_else(|| AppError::NotFound("Service not found".into()))?;
+        self.assert_not_yielding(&service)?;
+        let result = self.admit_and_start(&service).await;
+        self.end_yields_after_start(&service, result.is_ok());
+        result
+    }
+
+    /// Runs the admission checks of a start and then starts the process.
+    /// @param service - the service, which is allowed to start
+    async fn admit_and_start(&self, service: &ServiceRow) -> AppResult<serde_json::Value> {
+        let service_id = service.id.as_str();
         let registered = self.database.active_override(service_id)?.and_then(|entry| entry.cuda_device);
         // A registration that disagrees with a pin the command hard-codes has to be said out loud
         // in the place a person looks. Without it the guard silently polices a different card from
@@ -143,20 +161,21 @@ impl AppState {
             let _ = append_service_event(&self.config.runtime_root, service_id, &conflict);
         }
         if !self.processes.is_running(service_id) {
-            self.reap_gpu_orphans(&service, registered.as_deref()).await?;
+            self.reap_gpu_orphans(service, registered.as_deref()).await?;
+            self.make_room(service, registered.as_deref()).await?;
             let occupants = self.gpu_occupants(service_id)?;
-            assert_vram_available(&service, registered.as_deref(), &occupants).await.map_err(|error| {
+            assert_vram_available(service, registered.as_deref(), &occupants).await.map_err(|error| {
                 let _ = append_service_event(&self.config.runtime_root, service_id, &format!("START REFUSED. {error}"));
                 error
             })?;
         }
-        self.processes.free_port(&service).await?;
+        self.processes.free_port(service).await?;
         self.database.set_desired_status(service_id, "running")?;
-        let environment = self.service_environment(&service, registered.as_deref());
+        let environment = self.service_environment(service, registered.as_deref());
         // The wrapper truncates the run log, so a clear recorded against the previous run's bytes
         // would hide the new run's output.
         self.cleared_offsets.lock().remove(service_id);
-        let process = self.processes.start(&service, &environment).await?;
+        let process = self.processes.start(service, &environment).await?;
         if let Some(port) = service.port.and_then(|value| u16::try_from(value).ok()).filter(|_| service.wsl) { ensure_wsl_port_proxy(port).await?; }
         self.metrics.note_start();
         Ok(serde_json::json!({"id":service_id,"status":process.status,"pid":process.pid}))
@@ -427,7 +446,7 @@ impl AppState {
         let registered = override_entry.and_then(|entry| entry.cuda_device.clone());
         let tracked = self.processes.status(&service.id);
         let output = include_output.then(|| read_run_log_from(&self.config.runtime_root, &service.id, self.cleared_offset(&service.id), 1000).unwrap_or_default());
-        ServiceView { id: service.id, name: service.name, description: service.description, command: service.command.clone(), port: service.port, no_port: service.no_port, wsl: service.wsl, cuda_device: effective_cuda_device(registered.as_deref(), &service.command), registered_cuda_device: registered.clone(), cuda_device_source: if command_cuda_device(&service.command).is_some() { "command".into() } else { "profile".into() }, cuda_device_conflict: cuda_device_conflict(registered.as_deref(), &service.command), min_free_vram_mb: service.min_free_vram_mb, start_on_boot: override_entry.map(|entry| entry.start_on_boot).unwrap_or(false), auto_restart: override_entry.map(|entry| entry.auto_restart).unwrap_or(false), pid: tracked.as_ref().and_then(|value| value.pid).map(i64::from).or(service.pid), status: tracked.map(|value| value.status).unwrap_or(service.status), desired_status: service.desired_status, created_at: service.created_at, updated_at: service.updated_at, output }
+        ServiceView { id: service.id, name: service.name, description: service.description, command: service.command.clone(), port: service.port, no_port: service.no_port, wsl: service.wsl, cuda_device: effective_cuda_device(registered.as_deref(), &service.command), registered_cuda_device: registered.clone(), cuda_device_source: if command_cuda_device(&service.command).is_some() { "command".into() } else { "profile".into() }, cuda_device_conflict: cuda_device_conflict(registered.as_deref(), &service.command), min_free_vram_mb: service.min_free_vram_mb, gpu_unload_url: service.gpu_unload_url, start_on_boot: override_entry.map(|entry| entry.start_on_boot).unwrap_or(false), auto_restart: override_entry.map(|entry| entry.auto_restart).unwrap_or(false), pid: tracked.as_ref().and_then(|value| value.pid).map(i64::from).or(service.pid), status: tracked.map(|value| value.status).unwrap_or(service.status), desired_status: service.desired_status, created_at: service.created_at, updated_at: service.updated_at, output }
     }
 
     /// Reconciles one service against a shared listener snapshot and claim set.
@@ -519,6 +538,18 @@ impl AppState {
         Ok(occupants)
     }
 
+    /// Returns the running services that can be asked for their memory on the given cards.
+    /// @param cards - the cards that have too little free memory
+    /// @param exclude_service_id - the service that is about to start
+    pub fn running_marked_services(&self, cards: &[u32], exclude_service_id: &str) -> AppResult<Vec<ServiceRow>> {
+        let override_map = self.active_override_map()?;
+        Ok(self.database.list_services()?.into_iter().filter(|service| {
+            if service.gpu_unload_url.is_none() || service.id == exclude_service_id || !self.processes.is_running(&service.id) { return false; }
+            let registered = override_map.get(&service.id).and_then(|entry| entry.cuda_device.as_deref());
+            effective_cuda_device(registered, &service.command).is_some_and(|value| parse_cuda_devices(&value).iter().any(|card| cards.contains(card)))
+        }).collect())
+    }
+
     /// Performs the scoped GPU orphan sweep for a service by id, for callers that only have a port.
     ///
     /// Killing the PID on a port is not the same as freeing the card: kill-port reported success on
@@ -579,10 +610,12 @@ impl AppState {
     /// `SWITCH_MEMORY_WAIT` the start is made anyway and reports its own refusal (task-3885).
     /// @param service_id - the service to start
     async fn start_when_card_is_free(&self, service_id: &str) -> AppResult<serde_json::Value> {
-        let deadline = Instant::now() + SWITCH_MEMORY_WAIT;
+        let (begin, deadline) = (Instant::now(), Instant::now() + SWITCH_MEMORY_WAIT);
         while let Some(service) = self.database.get_service(service_id)?.filter(|_| !self.processes.is_running(service_id) && Instant::now() < deadline) {
             let registered = self.database.active_override(service_id)?.and_then(|entry| entry.cuda_device);
             if assert_vram_available(&service, registered.as_deref(), &HashMap::new()).await.is_ok() { break; }
+            // The memory did not come back from the services that stopped, so the marked ones are asked.
+            if begin.elapsed() >= SWITCH_ASK_AFTER { self.make_room(&service, registered.as_deref()).await?; }
             sleep(Duration::from_secs(1)).await;
         }
         self.start_service(service_id).await
@@ -615,6 +648,8 @@ impl AppState {
 
 /// How long a start in a profile switch waits for the stopped services to give their memory back.
 const SWITCH_MEMORY_WAIT: Duration = Duration::from_secs(60);
+/// How long a start in a profile switch waits before it asks the services marked with `gpuUnloadUrl` to unload.
+const SWITCH_ASK_AFTER: Duration = Duration::from_secs(10);
 
 /// Decides what a profile switch does with one service, or `None` for nothing.
 ///
@@ -753,7 +788,7 @@ fn validate_cuda_registration(registered: Option<&str>, command: &str) -> AppRes
 
 /// Converts a revision snapshot into the normal partial-update structure.
 fn mutation_from_snapshot(snapshot: &ConfigSnapshot) -> ServiceMutation {
-    ServiceMutation { name: Some(snapshot.name.clone()), description: Some(snapshot.description.clone()), command: Some(snapshot.command.clone()), port: Some(snapshot.port), no_port: Some(snapshot.no_port), wsl: Some(snapshot.wsl), cuda_device: Some(snapshot.cuda_device.clone()), min_free_vram_mb: Some(snapshot.min_free_vram_mb), start_on_boot: Some(snapshot.start_on_boot), auto_restart: Some(snapshot.auto_restart), reason: None, author: None }
+    ServiceMutation { name: Some(snapshot.name.clone()), description: Some(snapshot.description.clone()), command: Some(snapshot.command.clone()), port: Some(snapshot.port), no_port: Some(snapshot.no_port), wsl: Some(snapshot.wsl), cuda_device: Some(snapshot.cuda_device.clone()), min_free_vram_mb: Some(snapshot.min_free_vram_mb), gpu_unload_url: Some(snapshot.gpu_unload_url.clone()), start_on_boot: Some(snapshot.start_on_boot), auto_restart: Some(snapshot.auto_restart), reason: None, author: None }
 }
 
 #[cfg(test)]
@@ -763,7 +798,7 @@ mod tests {
 
     /// Builds a minimal service record for pure domain-selection tests.
     fn fixture_service(id: &str, desired_status: &str, wsl: bool) -> ServiceRow {
-        ServiceRow { id: id.into(), name: id.into(), description: None, command: "fixture.exe".into(), port: Some(45000), no_port: false, wsl, cuda_device: None, min_free_vram_mb: None, start_on_boot: false, pid: None, status: "stopped".into(), desired_status: desired_status.into(), created_at: "2026-01-01T00:00:00.000Z".into(), updated_at: "2026-01-01T00:00:00.000Z".into() }
+        ServiceRow { id: id.into(), name: id.into(), description: None, command: "fixture.exe".into(), port: Some(45000), no_port: false, wsl, cuda_device: None, min_free_vram_mb: None, start_on_boot: false, pid: None, status: "stopped".into(), desired_status: desired_status.into(), created_at: "2026-01-01T00:00:00.000Z".into(), updated_at: "2026-01-01T00:00:00.000Z".into(), gpu_unload_url: None }
     }
 
     /// Builds one active profile whose specified services are boot-managed.
@@ -775,6 +810,13 @@ mod tests {
     /// Builds one service's settings in a profile.
     fn fixture_entry(card: Option<&str>, start_on_boot: bool) -> ProfileServiceView {
         ProfileServiceView { id: "entry".into(), profile_id: "profile".into(), service_id: "service".into(), cuda_device: card.map(Into::into), start_on_boot, auto_restart: false, service: ProfileServiceSummary { name: "service".into(), port: None } }
+    }
+
+    /// A service that starts only on request and stays on its card is never started, stopped or restarted by a switch (task-3945).
+    #[test]
+    fn a_switch_leaves_a_service_that_starts_on_request_alone() {
+        let entry = fixture_entry(Some("0"), false);
+        for running in [false, true] { assert_eq!(profile_action(running, Some(&entry), Some(&entry)), None); }
     }
 
     /// A switch moves a running service whose card differs, also when no profile starts it at boot.

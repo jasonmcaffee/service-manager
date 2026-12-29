@@ -19,6 +19,7 @@ impl Database {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+        add_missing_columns(&connection)?;
         Ok(Self { connection: Mutex::new(connection) })
     }
 
@@ -108,8 +109,8 @@ impl Database {
         let mut connection = self.connection.lock();
         let transaction = connection.transaction().map_err(|error| AppError::internal("starting service create transaction", error))?;
         transaction.execute(
-            "INSERT INTO Service (id,name,description,command,port,noPort,wsl,cudaDevice,minFreeVramMb,startOnBoot,pid,status,desiredStatus,createdAt,updatedAt) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,0,NULL,'stopped','stopped',?9,?9)",
-            params![id, name, flatten_string(&mutation.description), command, flatten_option(&mutation.port), bool_i64(mutation.no_port.unwrap_or(false)), bool_i64(mutation.wsl.unwrap_or(false)), flatten_option(&mutation.min_free_vram_mb), timestamp],
+            "INSERT INTO Service (id,name,description,command,port,noPort,wsl,cudaDevice,minFreeVramMb,startOnBoot,pid,status,desiredStatus,createdAt,updatedAt,gpuUnloadUrl) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,0,NULL,'stopped','stopped',?9,?9,?10)",
+            params![id, name, flatten_string(&mutation.description), command, flatten_option(&mutation.port), bool_i64(mutation.no_port.unwrap_or(false)), bool_i64(mutation.wsl.unwrap_or(false)), flatten_option(&mutation.min_free_vram_mb), timestamp, flatten_string(&mutation.gpu_unload_url)],
         ).map_err(|error| AppError::internal("creating service", error))?;
         let profiles = profile_ids(&transaction)?;
         for (profile_id, _) in &profiles {
@@ -134,8 +135,8 @@ impl Database {
         let before = snapshot_in_transaction(&transaction, service_id, None)?;
         let merged = merge_service_mutation(&current, mutation);
         transaction.execute(
-            "UPDATE Service SET name=?2,description=?3,command=?4,port=?5,noPort=?6,wsl=?7,minFreeVramMb=?8,status=?9,pid=?10,updatedAt=?11 WHERE id=?1",
-            params![service_id, merged.name, merged.description, merged.command, merged.port, bool_i64(merged.no_port), bool_i64(merged.wsl), merged.min_free_vram_mb, current.status, current.pid, now_millis()],
+            "UPDATE Service SET name=?2,description=?3,command=?4,port=?5,noPort=?6,wsl=?7,minFreeVramMb=?8,status=?9,pid=?10,updatedAt=?11,gpuUnloadUrl=?12 WHERE id=?1",
+            params![service_id, merged.name, merged.description, merged.command, merged.port, bool_i64(merged.no_port), bool_i64(merged.wsl), merged.min_free_vram_mb, current.status, current.pid, now_millis(), merged.gpu_unload_url],
         ).map_err(|error| AppError::internal("updating service", error))?;
         update_active_override(&transaction, service_id, mutation)?;
         let after = snapshot_in_transaction(&transaction, service_id, None)?;
@@ -249,12 +250,19 @@ impl Database {
     }
 }
 
-const SERVICE_SELECT_BASE: &str = "SELECT id,name,description,command,port,noPort,wsl,cudaDevice,minFreeVramMb,startOnBoot,pid,status,desiredStatus,createdAt,updatedAt FROM Service";
-const SERVICE_SELECT: &str = "SELECT id,name,description,command,port,noPort,wsl,cudaDevice,minFreeVramMb,startOnBoot,pid,status,desiredStatus,createdAt,updatedAt FROM Service ORDER BY createdAt ASC";
+/// Adds the columns that a database from before them does not have. The table was made by Prisma, which no longer runs.
+fn add_missing_columns(connection: &Connection) -> rusqlite::Result<()> {
+    let exists = connection.prepare("SELECT 1 FROM pragma_table_info('Service') WHERE name='gpuUnloadUrl'")?.exists([])?;
+    if !exists { connection.execute_batch("ALTER TABLE Service ADD COLUMN gpuUnloadUrl TEXT")?; }
+    Ok(())
+}
+
+const SERVICE_SELECT_BASE: &str = "SELECT id,name,description,command,port,noPort,wsl,cudaDevice,minFreeVramMb,startOnBoot,pid,status,desiredStatus,createdAt,updatedAt,gpuUnloadUrl FROM Service";
+const SERVICE_SELECT: &str = "SELECT id,name,description,command,port,noPort,wsl,cudaDevice,minFreeVramMb,startOnBoot,pid,status,desiredStatus,createdAt,updatedAt,gpuUnloadUrl FROM Service ORDER BY createdAt ASC";
 
 /// Decodes one SQLite service row.
 fn map_service_row(row: &Row<'_>) -> rusqlite::Result<ServiceRow> {
-    Ok(ServiceRow { id: row.get(0)?, name: row.get(1)?, description: row.get(2)?, command: row.get(3)?, port: row.get(4)?, no_port: row.get::<_, i64>(5)? != 0, wsl: row.get::<_, i64>(6)? != 0, cuda_device: row.get(7)?, min_free_vram_mb: row.get(8)?, start_on_boot: row.get::<_, i64>(9)? != 0, pid: row.get(10)?, status: row.get(11)?, desired_status: row.get(12)?, created_at: decode_datetime(row, 13)?, updated_at: decode_datetime(row, 14)? })
+    Ok(ServiceRow { id: row.get(0)?, name: row.get(1)?, description: row.get(2)?, command: row.get(3)?, port: row.get(4)?, no_port: row.get::<_, i64>(5)? != 0, wsl: row.get::<_, i64>(6)? != 0, cuda_device: row.get(7)?, min_free_vram_mb: row.get(8)?, start_on_boot: row.get::<_, i64>(9)? != 0, pid: row.get(10)?, status: row.get(11)?, desired_status: row.get(12)?, created_at: decode_datetime(row, 13)?, updated_at: decode_datetime(row, 14)?, gpu_unload_url: row.get(15)? })
 }
 
 /// Decodes a profile without its nested overrides.
@@ -282,7 +290,7 @@ fn snapshot_in_transaction(connection: &Connection, service_id: &str, profile_id
         connection.query_row("SELECT id,name FROM RunProfile WHERE isActive=1 LIMIT 1", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()
     }.map_err(|error| AppError::internal("capturing profile snapshot", error))?;
     let override_row = profile.as_ref().and_then(|(id, _)| connection.query_row("SELECT cudaDevice,startOnBoot,autoRestart FROM RunProfileService WHERE profileId=?1 AND serviceId=?2", params![id, service_id], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)? != 0))).optional().ok().flatten());
-    Ok(Some(ConfigSnapshot { name: service.name, description: service.description, command: service.command, port: service.port, no_port: service.no_port, wsl: service.wsl, min_free_vram_mb: service.min_free_vram_mb, profile_id: profile.as_ref().map(|value| value.0.clone()), profile_name: profile.as_ref().map(|value| value.1.clone()), cuda_device: override_row.as_ref().and_then(|value| value.0.clone()), start_on_boot: override_row.as_ref().map(|value| value.1).unwrap_or(false), auto_restart: override_row.as_ref().map(|value| value.2).unwrap_or(false) }))
+    Ok(Some(ConfigSnapshot { name: service.name, description: service.description, command: service.command, port: service.port, no_port: service.no_port, wsl: service.wsl, min_free_vram_mb: service.min_free_vram_mb, profile_id: profile.as_ref().map(|value| value.0.clone()), profile_name: profile.as_ref().map(|value| value.1.clone()), cuda_device: override_row.as_ref().and_then(|value| value.0.clone()), start_on_boot: override_row.as_ref().map(|value| value.1).unwrap_or(false), auto_restart: override_row.as_ref().map(|value| value.2).unwrap_or(false), gpu_unload_url: service.gpu_unload_url }))
 }
 
 /// Inserts an immutable revision and precomputes its changed-field array.
@@ -323,7 +331,7 @@ fn update_active_override(connection: &Connection, service_id: &str, mutation: &
 
 /// Merges omitted service fields with their current persistent values.
 fn merge_service_mutation(current: &ServiceRow, mutation: &ServiceMutation) -> ServiceRow {
-    ServiceRow { id: current.id.clone(), name: mutation.name.clone().unwrap_or_else(|| current.name.clone()), description: mutation.description.clone().unwrap_or_else(|| current.description.clone()), command: mutation.command.clone().unwrap_or_else(|| current.command.clone()), port: mutation.port.unwrap_or(current.port), no_port: mutation.no_port.unwrap_or(current.no_port), wsl: mutation.wsl.unwrap_or(current.wsl), cuda_device: current.cuda_device.clone(), min_free_vram_mb: mutation.min_free_vram_mb.unwrap_or(current.min_free_vram_mb), start_on_boot: current.start_on_boot, pid: current.pid, status: current.status.clone(), desired_status: current.desired_status.clone(), created_at: current.created_at.clone(), updated_at: format_datetime(now_millis()) }
+    ServiceRow { id: current.id.clone(), name: mutation.name.clone().unwrap_or_else(|| current.name.clone()), description: mutation.description.clone().unwrap_or_else(|| current.description.clone()), command: mutation.command.clone().unwrap_or_else(|| current.command.clone()), port: mutation.port.unwrap_or(current.port), no_port: mutation.no_port.unwrap_or(current.no_port), wsl: mutation.wsl.unwrap_or(current.wsl), cuda_device: current.cuda_device.clone(), min_free_vram_mb: mutation.min_free_vram_mb.unwrap_or(current.min_free_vram_mb), start_on_boot: current.start_on_boot, pid: current.pid, status: current.status.clone(), desired_status: current.desired_status.clone(), created_at: current.created_at.clone(), updated_at: format_datetime(now_millis()), gpu_unload_url: mutation.gpu_unload_url.clone().unwrap_or_else(|| current.gpu_unload_url.clone()) }
 }
 
 /// Computes JSON field-level differences between two effective snapshots.
@@ -382,18 +390,19 @@ mod tests {
              CREATE TABLE ConfigRevision (id TEXT PRIMARY KEY,serviceId TEXT NOT NULL,serviceName TEXT NOT NULL,profileId TEXT,profileName TEXT,changeType TEXT NOT NULL,author TEXT NOT NULL DEFAULT 'ui',reason TEXT NOT NULL,snapshot TEXT,previous TEXT,changedFields TEXT NOT NULL DEFAULT '[]',revertedFromRevisionId TEXT,createdAt INTEGER NOT NULL);
              INSERT INTO RunProfile (id,name,isActive,createdAt,updatedAt) VALUES ('balanced','Balanced',1,1770305420144,1770305420144),('two-gpu','2 Gpu',0,1770305420145,1770305420145);",
         ).expect("creating test schema");
+        add_missing_columns(&connection).expect("adding the newer columns");
         Database { connection: Mutex::new(connection) }
     }
 
     /// Creates a representative service mutation for repository operations.
     fn test_mutation() -> ServiceMutation {
-        ServiceMutation { name: Some("Fixture Service".into()), description: Some(Some("fixture description".into())), command: Some("node fixture.cjs".into()), port: Some(Some(45678)), no_port: Some(false), wsl: Some(false), cuda_device: Some(Some("1".into())), min_free_vram_mb: Some(Some(2048)), start_on_boot: Some(true), auto_restart: Some(true), reason: None, author: None }
+        ServiceMutation { name: Some("Fixture Service".into()), description: Some(Some("fixture description".into())), command: Some("node fixture.cjs".into()), port: Some(Some(45678)), no_port: Some(false), wsl: Some(false), cuda_device: Some(Some("1".into())), min_free_vram_mb: Some(Some(2048)), gpu_unload_url: Some(Some("http://127.0.0.1:45678/unload".into())), start_on_boot: Some(true), auto_restart: Some(true), reason: None, author: None }
     }
 
     /// Confirms field diffs include only values that actually changed.
     #[test]
     fn snapshot_diff_reports_changed_values() {
-        let before = ConfigSnapshot { name: "A".into(), description: None, command: "one".into(), port: Some(1), no_port: false, wsl: false, min_free_vram_mb: None, profile_id: None, profile_name: None, cuda_device: None, start_on_boot: false, auto_restart: false };
+        let before = ConfigSnapshot { name: "A".into(), description: None, command: "one".into(), port: Some(1), no_port: false, wsl: false, min_free_vram_mb: None, profile_id: None, profile_name: None, cuda_device: None, start_on_boot: false, auto_restart: false, gpu_unload_url: None };
         let after = ConfigSnapshot { name: "A".into(), command: "two".into(), ..before.clone() };
         let diff = diff_snapshots(Some(&before), Some(&after));
         assert_eq!(diff.len(), 1);
@@ -420,6 +429,22 @@ mod tests {
         assert_eq!(storage_types, ("integer".into(), "integer".into()));
         assert_eq!(revision_type, "integer");
         assert_eq!(override_count, 2);
+    }
+
+    /// The newer column is added once, kept by updates that do not name it, cleared by null and recorded in the history.
+    #[test]
+    fn the_unload_address_is_stored_and_recorded() {
+        let database = test_database();
+        add_missing_columns(&database.connection.lock()).expect("a second time changes nothing");
+        let service = database.create_service(&test_mutation(), "Create integration fixture", "agent").expect("creating fixture service");
+        let rename = ServiceMutation { name: Some("Renamed Fixture".into()), ..ServiceMutation::default() };
+        let renamed = database.update_service(&service.id, &rename, "Rename integration fixture", "agent", "update", None).expect("renaming fixture");
+        assert_eq!(renamed.gpu_unload_url.as_deref(), Some("http://127.0.0.1:45678/unload"));
+        let clear = ServiceMutation { gpu_unload_url: Some(None), ..ServiceMutation::default() };
+        let cleared = database.update_service(&service.id, &clear, "Clear the unload address", "agent", "update", None).expect("clearing the address");
+        assert_eq!(cleared.gpu_unload_url, None);
+        let revisions = database.list_revisions(&service.id, 10).expect("listing revisions");
+        assert!(revisions.iter().any(|revision| revision.changed_fields.iter().any(|change| change["field"] == "gpuUnloadUrl" && change["to"].is_null())));
     }
 
     /// Omitted optional fields remain unchanged while explicit null clears a nullable field.

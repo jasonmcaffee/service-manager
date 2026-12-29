@@ -142,14 +142,27 @@ pub async fn assert_vram_available(service: &ServiceRow, registered: Option<&str
     let devices = effective_cuda_device(registered, &service.command).map(|value| parse_cuda_devices(&value)).unwrap_or_default();
     if devices.is_empty() { return Ok(()); }
     let Some(readings) = query_gpu_memory().await else { return Ok(()) };
-    for device in devices {
-        let Some(reading) = readings.iter().find(|reading| reading.index == device) else { continue };
-        let threshold = required_mb + VRAM_SAFETY_MARGIN_MB;
-        if reading.free_mb >= threshold { continue; }
-        let held_by = occupants.get(&device).filter(|names| !names.is_empty()).map(|names| format!(" Held by: {}.", names.join(", "))).unwrap_or_default();
-        return Err(AppError::Conflict(format!("Cannot start {}: GPU {} has {} MB free, but {} MB is required including the {} MB safety margin.{}", service.name, device, reading.free_mb, threshold, VRAM_SAFETY_MARGIN_MB, held_by)));
-    }
-    Ok(())
+    let threshold = required_mb + VRAM_SAFETY_MARGIN_MB;
+    let Some(reading) = readings_below(&devices, &readings, threshold).into_iter().next() else { return Ok(()) };
+    let held_by = occupants.get(&reading.index).filter(|names| !names.is_empty()).map(|names| format!(" Held by: {}.", names.join(", "))).unwrap_or_default();
+    Err(AppError::Conflict(format!("Cannot start {}: GPU {} has {} MB free, but {} MB is required including the {} MB safety margin.{}", service.name, reading.index, reading.free_mb, threshold, VRAM_SAFETY_MARGIN_MB, held_by)))
+}
+
+/// Returns the readings of the given cards that have less free memory than a start needs.
+/// @param devices - the cards the service uses
+/// @param threshold - the memory it needs, with the safety margin
+fn readings_below(devices: &[u32], readings: &[GpuMemory], threshold: i64) -> Vec<GpuMemory> {
+    devices.iter().filter_map(|device| readings.iter().find(|reading| reading.index == *device)).filter(|reading| reading.free_mb < threshold).cloned().collect()
+}
+
+/// Returns the cards that have too little free memory for a service to start. Empty when it can start or nothing is known.
+/// @param registered - its card in the active profile
+pub async fn short_cards(service: &ServiceRow, registered: Option<&str>) -> Vec<u32> {
+    let Some(required_mb) = service.min_free_vram_mb.filter(|value| *value > 0) else { return Vec::new() };
+    let devices = effective_cuda_device(registered, &service.command).map(|value| parse_cuda_devices(&value)).unwrap_or_default();
+    if devices.is_empty() { return Vec::new(); }
+    let readings = query_gpu_memory().await.unwrap_or_default();
+    readings_below(&devices, &readings, required_mb + VRAM_SAFETY_MARGIN_MB).into_iter().map(|reading| reading.index).collect()
 }
 
 /// Reports whether a GPU orphan sweep could possibly find anything for this service.
@@ -271,7 +284,7 @@ mod tests {
     /// Builds a service row whose command and registered device the sweep guard can be asked about.
     /// @param command - the service's start command
     fn service_with_command(command: &str) -> ServiceRow {
-        ServiceRow { id: "svc".into(), name: "Fixture".into(), description: None, command: command.into(), port: Some(45000), no_port: false, wsl: false, cuda_device: None, min_free_vram_mb: None, start_on_boot: false, pid: None, status: "stopped".into(), desired_status: "stopped".into(), created_at: String::new(), updated_at: String::new() }
+        ServiceRow { id: "svc".into(), name: "Fixture".into(), description: None, command: command.into(), port: Some(45000), no_port: false, wsl: false, cuda_device: None, min_free_vram_mb: None, start_on_boot: false, pid: None, status: "stopped".into(), desired_status: "stopped".into(), created_at: String::new(), updated_at: String::new(), gpu_unload_url: None }
     }
 
     /// The guard that lets a start skip two process-table snapshots must only skip a sweep that

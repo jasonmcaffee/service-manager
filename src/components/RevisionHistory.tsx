@@ -27,6 +27,7 @@ const FIELD_LABELS: Record<string, string> = {
   noPort: 'No-port',
   wsl: 'WSL',
   minFreeVramMb: 'Min free VRAM (MB)',
+  gpuUnloadUrl: 'Gives GPU memory back at',
   cudaDevice: 'CUDA device',
   startOnBoot: 'Start on boot',
 }
@@ -71,7 +72,7 @@ function ChangedFieldRow({ change }: { change: ChangedField }) {
 }
 
 function SnapshotView({ snapshot }: { snapshot: ConfigSnapshot }) {
-  const scalarFields: Array<keyof ConfigSnapshot> = ['name', 'description', 'port', 'noPort', 'wsl', 'cudaDevice', 'startOnBoot', 'minFreeVramMb']
+  const scalarFields: Array<keyof ConfigSnapshot> = ['name', 'description', 'port', 'noPort', 'wsl', 'cudaDevice', 'startOnBoot', 'minFreeVramMb', 'gpuUnloadUrl']
   return (
     <div className="space-y-2">
       <div className="grid grid-cols-2 gap-x-4 gap-y-1">

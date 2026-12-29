@@ -19,6 +19,8 @@ export interface Service {
   /** Explanation shown when the registration and the command disagree, else null. */
   cudaDeviceConflict?: string | null
   minFreeVramMb?: number | null
+  /** Loopback address that frees the GPU memory. A service that has one gives way to others. */
+  gpuUnloadUrl?: string | null
   startOnBoot: boolean
   /** Profile-scoped: bring this service back automatically if its process dies. */
   autoRestart: boolean
@@ -40,6 +42,8 @@ export interface ConfigSnapshot {
   noPort: boolean
   wsl: boolean
   minFreeVramMb: number | null
+  /** Loopback address that frees the GPU memory. A service that has one gives way to others. */
+  gpuUnloadUrl?: string | null
   /** Which profile the profile-scoped fields below were read from. */
   profileId: string | null
   profileName: string | null
